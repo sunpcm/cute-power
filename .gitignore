@@ -4,11 +4,10 @@ dist/
 *.app
 
 # 打包产物
-*.vsix
 *.dmg
-
-# 依赖
-node_modules/
 
 # 系统垃圾
 .DS_Store
+
+# WorkBuddy 项目数据（个人记忆/工作日志，不入库）
+.workbuddy/
