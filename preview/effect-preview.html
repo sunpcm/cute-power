@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN" data-page-node-id="b7Zs6GaFRgGXlUl13H0f8y">
+<head data-page-node-id="DTTAqYYUBKSf9HQlLATwSH">
+<meta charset="utf-8" data-page-node-id="vufsKXOLplggpX7e9yTg7a">
+<title>Power Mode 爱心特效 · 离线预览 / CSS 验收台</title>
+<!--
+  这个页面不依赖 VS Code，用来干两件事：
+
+  1. 预览：不用装扩展就能看到「多彩粒子 / 爱心」长什么样、动起来是什么手感。
+  2. 验收：把 VS Code 真实生成的装饰器 CSS **逐字段复刻**一遍，然后自动测量三件必须成立的事——
+     被装饰字符的位置、行高、行内宽度都不能因为特效而变化。特效一旦挤占了排版，
+     打字时后面的字就会被顶来顶去，比特效本身难受得多。
+
+  复刻依据是 VS Code 打包产物里的 getCSSTextForModelDecorationContentClassName（字段顺序、
+  content 的转义规则、width+height 触发 display:inline-block 都照抄）。粒子数值与 src/particles.ts
+  的 PRESETS 一一对应；改预设时这里要一起改，真值以源码为准。
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --fg: #24292f; --dim: #6b7280; --card: #ffffff; --line: #e5e7eb;
+    --accent: #d6336c; --ok: #1a7f37;
+    --ed-bg: #ffffff; --ed-fg: #1f2328; --ed-kw: #0000ff; --ed-str: #a31515; --ed-cmt: #008000;
+  }
+  body.dark {
+    --bg: #16181d; --fg: #e6e6e6; --dim: #9aa0a6; --card: #1f2227; --line: #33383f;
+    --ok: #57ab5a;
+    --ed-bg: #1e1e1e; --ed-fg: #d4d4d4; --ed-kw: #569cd6; --ed-str: #ce9178; --ed-cmt: #6a9955;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px 32px 60px; background: var(--bg); color: var(--fg);
+         font-family: -apple-system, "PingFang SC", "Helvetica Neue", Arial, sans-serif; font-size: 14px; line-height: 1.6; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 14px; margin: 26px 0 8px; color: var(--dim); font-weight: 600;
+       text-transform: uppercase; letter-spacing: .06em; }
+  p.lead { margin: 0 0 4px; color: var(--dim); max-width: 70ch; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-top: 10px; }
+  .rowhead { display: flex; align-items: baseline; gap: 10px; color: var(--dim); font-size: 13px; margin-bottom: 4px; }
+  .rowhead b { color: var(--fg); font-weight: 600; }
+  code { font-family: Menlo, Consolas, monospace; font-size: 12.5px; background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+  /* 模拟 VS Code 编辑器：关键规则从 workbench CSS 里抄的 */
+  .editor { position: relative; overflow: hidden; background: var(--ed-bg); color: var(--ed-fg);
+            font-family: Menlo, Consolas, monospace; font-size: 14px; line-height: 21px;
+            border-radius: 8px; padding: 10px 14px; }
+  .view-line { position: relative; height: 21px; white-space: pre; }
+  .mtk1 { color: var(--ed-fg); } .mtk2 { color: var(--ed-str); } .mtk3 { color: var(--ed-kw); } .mtk4 { color: var(--ed-cmt); }
+  .anchor { position: relative; }
+  /* 粒子：与扩展里 createRenderCache 生成的伪元素声明等价（0×0 不占位，内容溢出可见） */
+  .p { display: inline-block; width: 0; height: 0; position: relative; pointer-events: none; }
+  .p.dot { border-radius: 50%; }
+  /* 参考标记：插入点竖线 + 字身中线（只为看对齐用，不属于特效逻辑） */
+  .ref { position: absolute; pointer-events: none; background: var(--accent); opacity: .55; }
+  .caretbar { position: absolute; width: 1px; background: var(--accent); }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  button { font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 7px; cursor: pointer;
+           border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  pre#checks { margin: 0; font-family: Menlo, Consolas, monospace; font-size: 12.5px; white-space: pre-wrap; }
+  .ok { color: var(--ok); font-weight: 600; } .bad { color: #b3261e; font-weight: 600; }
+</style>
+</head>
+<body data-page-node-id="BQuNyOAEzF0uwGLuH0Rgil">
+<h1 data-page-node-id="3U4TdapX8qnEN2WunPrA35">Power Mode · 爱心特效离线预览</h1>
+<p class="lead" data-page-node-id="gSTlcfM5hl3BshqCnPuUaS">粒子全部按真实实现渲染：0×0 盒子 + <code data-page-node-id="q9mE1qdLGUiyOqNsRHNmqN">::before</code> 同款声明，爱心走字形（空心 ♡ 为主、实心 ♥ 少见），
+颜色是「每次按键换一个色系、簇内 ±10° 微扰」的多彩模式。</p>
+
+<div class="toolbar" data-page-node-id="rN8nGcpTJkBK8OLDDBRfm6">
+  <button id="play" data-page-node-id="e1DOz0nchgE748h9hOc95K">▶︎ 播放打字（连击加速）</button>
+  <button id="freeze" data-page-node-id="VWGSYCW1QYpwk1xXbSanAk">定格第 10 帧</button>
+  <button id="theme" data-page-node-id="ngdDSsMBOCEc5IDUp0naKR">切换编辑器明 / 暗</button>
+</div>
+
+<h2 data-page-node-id="jvRGXybpqa3Q7guT2qSxKg">图 1 · 对齐与尺寸（爱心 6 / 8 / 10px，圆点对照）</h2>
+<div class="card" data-page-node-id="a2UDStFt17HurQdMxC8Zqo">
+  <div class="rowhead" data-page-node-id="bXlN8JryxB6THgAGliDXuN"><b data-page-node-id="B3o63RFsNh3U5BCU7WS2lF">每颗粒子都挂在光标右边那个字符上</b><span data-page-node-id="T6H6R6FaBHfYmMxZHyQ8ZM">红色竖线 = 插入点，横线 = 字身中线</span></div>
+  <div class="editor" id="align" data-page-node-id="6voxUDDwDrK1hDWbrI68Hh"></div>
+</div>
+
+<h2 data-page-node-id="RUEf2h1eKAv5AtXCD7wCTE">图 2 · 三种风格的定格帧</h2>
+<div class="card" id="stages" data-page-node-id="jkXS6GHApwl87ANq7aXOli">
+  <div class="rowhead" data-page-node-id="wezbqbCfMZUFd8EHDfL4Cf"><b data-page-node-id="BSadFYUSX132jHf2z9bPBm">经典粒子（多彩）</b><span data-page-node-id="nFyJAIAAsxNhXVPUOI4QPg">powermode.preset = particles，默认</span></div>
+  <div class="editor" id="row-particles" data-page-node-id="I5pPX2fG45QjEX8d6SIH6w"></div>
+  <div class="rowhead" style="margin-top:14px" data-page-node-id="uFZDhLGx8tncOgxOuTA8PH"><b data-page-node-id="uB6L4oY5OAvXvcVyMjIBBq">爱心</b><span data-page-node-id="ENWb0dq9I8UO5fRBhuRmve">powermode.preset = hearts，替代原来的「爆裂」</span></div>
+  <div class="editor" id="row-hearts" data-page-node-id="6BjzHMJQNlk0joC1T1KSJ4"></div>
+  <div class="rowhead" style="margin-top:14px" data-page-node-id="dE33jizhguvGQHj8bAXhWS"><b data-page-node-id="HaJx1gojGsM39VRQ1clceI">烟花（保留原样，爆闪已减弱）</b><span data-page-node-id="rDmOLVKJN8PcIiZkS27KWc">powermode.preset = fireworks</span></div>
+  <div class="editor" id="row-fireworks" data-page-node-id="eoSnhNTIoa4BPsWxQ1eJBM"></div>
+</div>
+
+<h2 data-page-node-id="6ygwClwLeS0hsHKg3CeMTo">图 3 · 遮挡对比：同一行文字上压 14 颗粒子</h2>
+<div class="card" data-page-node-id="RkZIVZhb8ndPmI4BH3H9l8">
+  <div class="rowhead" data-page-node-id="VrCUbKcZatrmA8CLL1rzF4"><b data-page-node-id="wqQUmelVDZjQiQLlk1cQmn">旧「爆裂」</b><span data-page-node-id="P2hjOASTkYZbLf8HYTkbZL">圆点、最大 5px、另加 8 颗贴在光标上的爆闪 —— 字被糊掉</span></div>
+  <div class="editor" id="oc-old" data-page-node-id="GaS22QAx42RGSHApFECqlL"></div>
+  <div class="rowhead" style="margin-top:14px" data-page-node-id="pvjmvI8BerixSTcFVVjMDh"><b data-page-node-id="NjLqNAkYQMF0IPCahlSrmg">新「爱心」</b><span data-page-node-id="bEEkedWOMgCNoP8LCExX4z">空心 ♡ 占七成，墨量只有实心的三分之一，字仍旧读得清</span></div>
+  <div class="editor" id="oc-new" data-page-node-id="glC8V15pCDboSqXDTgLOGH"></div>
+</div>
+
+<h2 data-page-node-id="aG0VBySUHHxEMEll40KlHn">图 4 · 排版不变量（自动测量）</h2>
+<div class="card" data-page-node-id="WS1FaDXuGBoI3h5x6ayKgA"><pre id="checks" data-page-node-id="MuGaQU8I9azHJQTiBrem3G">measuring…</pre></div>
+
+<script>
+// ============================================================================
+// 1. 复刻 VS Code 的附件 CSS 生成：字段顺序、content 转义规则都照抄打包产物里的实现
+// ============================================================================
+const TEMPLATE = {
+  verticalAlign: 'vertical-align:{0};', fontStyle: 'font-style:{0};', fontWeight: 'font-weight:{0};',
+  fontSize: 'font-size:{0};', fontFamily: 'font-family:{0};', textDecoration: 'text-decoration:{0};',
+  color: 'color:{0};', opacity: 'opacity:{0};', backgroundColor: 'background-color:{0};',
+  margin: 'margin:{0};', padding: 'padding:{0};', width: 'width:{0};', height: 'height:{0};',
+};
+function attachmentCSS(o) {
+  const out = [];
+  if (typeof o.contentText === 'string') {
+    out.push(`content:'${o.contentText.match(/^.*$/m)[0].replace(/['\\]/g, '\\$&')}';`);
+  }
+  for (const k of ['verticalAlign','fontStyle','fontWeight','fontSize','fontFamily','textDecoration',
+                   'color','opacity','backgroundColor','margin','padding']) {
+    if (typeof o[k] === 'string') out.push(TEMPLATE[k].replace('{0}', o[k]));
+  }
+  if (typeof o.width === 'string' && typeof o.height === 'string') {
+    out.push(`width:${o.width};`, `height:${o.height};`, 'display:inline-block;');
+  }
+  return out.join('');
+}
+
+// ============================================================================
+// 2. 与 src/particles.ts 对齐的预设与物理（改源码时这里一起改）
+// ============================================================================
+const HOLLOW = '\u2661\uFE0E', SOLID = '\u2665\uFE0E';
+const HEART_HALF_EM = '0.3em';    // ♡ 的推进宽度实测 0.602em，取一半
+const PRESETS = {
+  particles: { count: [5, 15], size: [2, 3], vx: [-1, 1], vy: [-3.5, -1.5], gravity: 0.075, decay: 0.96, shape: 'dot' },
+  fireworks: { count: [26, 52], size: [2, 4], vx: [-3.5, 3.5], vy: [-4.5, 1], gravity: 0.1, decay: 0.945, flash: 3, shape: 'dot' },
+  hearts:    { count: [5, 11], size: [6, 10], vx: [-1.2, 1.2], vy: [-3.2, -1.2], gravity: -0.008, decay: 0.952, shape: 'heart', solid: 0.3, rainbow: 0.2 },
+};
+
+// 固定种子，让「定格第 N 帧」每次结果一样（真实现里用 Math.random，观感相同）
+let seed = 20260911;
+const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+const rf = (a, b) => a + rnd() * (b - a);
+const ri = (a, b) => Math.floor(rf(a, b + 1));
+
+/** 多彩色系：一次迸发先定基础色相，簇内 ±10° 微扰（POWERMODE 原版 colorful） */
+function colorfulPalette() {
+  const base = rf(0, 360);
+  return () => `hsla(${rf(base - 10, base + 10).toFixed(0)}, 100%, ${rf(50, 80).toFixed(0)}%, 1)`;
+}
+
+function makeAttachment(p, x, y) {
+  const o = { contentText: '', width: '0px', height: '0px', opacity: p.alpha.toFixed(2), textDecoration: '' };
+  if (p.shape === 'heart') {
+    o.contentText = p.solid ? SOLID : HOLLOW;
+    o.color = p.color;
+    o.fontSize = p.size.toFixed(1) + 'px';
+    o.verticalAlign = 'middle';
+    o.textDecoration = `none;position:relative;line-height:0;${p.tilt ? `transform:rotate(${p.tilt}deg);` : ''}` +
+      `left:calc(${x.toFixed(2)}px - ${HEART_HALF_EM});top:${y.toFixed(2)}px;pointer-events:none;`;
+  } else {
+    o.borderRadius = '50%';
+    o.textDecoration = 'none;position:relative;' +
+      `left:${x.toFixed(2)}px;top:calc(-0.35em + ${y.toFixed(2)}px);` +
+      `box-shadow:0 0 0 ${(p.size / 2).toFixed(2)}px ${p.color};pointer-events:none;`;
+  }
+  return { o, css: attachmentCSS(o) };
+}
+
+function spawnBurst(name, solidOverride) {
+  const ps = PRESETS[name];
+  const next = colorfulPalette();
+  const out = [];
+  const count = Math.round(ri(ps.count[0], ps.count[1]));
+  for (let i = 0; i < count; i++) out.push(mk(ps, next, solidOverride));
+  const flash = ps.flash ?? 0;
+  for (let i = 0; i < flash; i++) {
+    const p = mk(ps, next, solidOverride);
+    p.fixed = true; p.x = rf(-4, 4); p.y = rf(-4, 2);
+    p.size = rf(ps.size[0], ps.size[1] + 2); p.alpha = 0.45; p.decay = Math.min(p.decay, 0.88);
+    out.push(p);
+  }
+  return out;
+}
+function mk(ps, next, solidOverride) {
+  const shape = ps.shape === 'mix' ? (rnd() < 0.45 ? 'heart' : 'dot') : ps.shape;
+  const size = shape === 'heart' ? Math.max(rf(ps.size[0], ps.size[1]), 6) : rf(ps.size[0], ps.size[1]);
+  return { shape, size, x: rf(-2, 2), y: 0, vx: rf(ps.vx[0], ps.vx[1]), vy: rf(ps.vy[0], ps.vy[1]),
+           gravity: ps.gravity, decay: Math.min(0.995, ps.decay + rf(-0.005, 0.005)),
+           alpha: 1, color: next(), tilt: shape === 'heart' ? Math.round(rf(-18, 18) / 6) * 6 : 0,
+           solid: solidOverride !== undefined ? solidOverride : (shape === 'heart' && rnd() < (ps.solid ?? 0.3)) };
+}
+
+// ============================================================================
+// 3. 把粒子挂到「锚点字符」上（等价于扩展里的 range + ::before）
+// ============================================================================
+function mount(lineEl, anchorCharIndex, particles) {
+  const spans = [...lineEl.querySelectorAll('.ch')];
+  const host = spans[anchorCharIndex];
+  const nodes = [];
+  for (const p of particles) {
+    const s = document.createElement('span');
+    s.className = 'p' + (p.shape === 'dot' ? ' dot' : '');
+    s.textContent = p.shape === 'heart' ? (p.solid ? SOLID : HOLLOW) : '';
+    host.insertBefore(s, host.firstChild);
+    const { css } = makeAttachment(p, p.x, p.y);
+    s.setAttribute('style', css + 'opacity:' + p.alpha.toFixed(2));
+    s._p = p; s._host = host;
+    nodes.push(s);
+  }
+  return nodes;
+}
+/** 按 60fps 基准推进一步物理，并刷新每颗粒子的定位 */
+function step(nodes, dt = 1) {
+  for (const s of nodes) {
+    const p = s._p;
+    if (!p.fixed) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.gravity * dt; }
+    p.alpha *= Math.pow(p.decay, dt);
+    const { css } = makeAttachment(p, p.x, p.y);
+    s.setAttribute('style', css + 'opacity:' + Math.max(p.alpha, 0).toFixed(2));
+    if (p.alpha < 0.05) s.style.display = 'none';
+  }
+}
+
+// ============================================================================
+// 4. 版面：一行代码 + 分词 span（真编辑器里每个 token 也是这样分出来的）
+// ============================================================================
+function buildLine(container, html) {
+  const el = document.createElement('div');
+  el.className = 'view-line';
+  el.innerHTML = html;
+  container.appendChild(el);
+  // 把文本节点拆成逐字符 span，方便指定「光标右边那个字符」
+  (function walk(n) {
+    for (const c of [...n.childNodes]) {
+      if (c.nodeType === 3) {
+        const frag = document.createDocumentFragment();
+        for (const ch of c.textContent) {
+          const sp = document.createElement('span');
+          sp.className = 'ch'; sp.textContent = ch; frag.appendChild(sp);
+        }
+        n.replaceChild(frag, c);
+      } else walk(c);
+    }
+  })(el);
+  return el;
+}
+// 小心：示例代码里不要再出现 ♡ ♥ 这类字形，否则截图里分不清哪些是文字、哪些是粒子
+const CODE = '<span class="mtk3">const</span> <span class="mtk1">hearts</span> <span class="mtk3">=</span> <span class="mtk2">"敲一下，飘一颗"</span><span class="mtk1">;</span>';
+
+// 图 1：对齐测试——同一行里挑几个字符各挂一颗，看是否落在插入点十字上
+const alignEl = document.getElementById('align');
+const alignLine = buildLine(alignEl, CODE);
+[['heart', 6, false], ['heart', 8, true], ['heart', 10, true], ['dot', 3, false], ['dot', 6, false]]
+  .forEach(([shape, size, solid], i) => {
+    const next = colorfulPalette();
+    const p = mk({ ...PRESETS.hearts, shape, size: [size, size] }, next, solid);
+    p.size = size; p.x = 0; p.y = 0;
+    mount(alignLine, 6 + i * 3, [p]);
+    const ch = alignLine.querySelectorAll('.ch')[6 + i * 3];
+    const r = ch.getBoundingClientRect(), lr = alignEl.getBoundingClientRect();
+    const bar = document.createElement('div');
+    bar.className = 'caretbar';
+    bar.style.cssText = `left:${r.left - lr.left}px;top:${r.top - lr.top - 4}px;height:29px`;
+    alignEl.appendChild(bar);
+    const mid = document.createElement('div');
+    mid.className = 'ref';
+    mid.style.cssText = `left:${r.left - lr.left - 11}px;top:${r.top - lr.top + r.height / 2}px;width:22px;height:1px`;
+    alignEl.appendChild(mid);
+  });
+
+// 图 2：三种风格的定格帧（生成后推进 10 帧，就是「敲下去 0.33 秒」的样子）
+// 上面留两行空白：爱心是往上飘的，不加留白会被 .editor 的 overflow:hidden 裁掉，
+// 真编辑器里那层裁剪是视口大小，不会有这个问题。
+const frozen = [];
+for (const name of ['particles', 'hearts', 'fireworks']) {
+  const ed = document.getElementById('row-' + name);
+  buildLine(ed, '');
+  buildLine(ed, '');
+  const line = buildLine(ed, CODE);
+  const nodes = mount(line, 6, spawnBurst(name));
+  for (let i = 0; i < 10; i++) step(nodes);
+  frozen.push({ ed, line, nodes, name });
+}
+
+// 图 3：遮挡对比
+function occlusionRow(id, shape, size, n, label) {
+  const ed = document.getElementById(id);
+  const line = buildLine(ed, '<span class="mtk1">const 中文混排 mixedText = 42;</span> <span class="mtk4">// 这一行被粒子压着</span>');
+  const ps = { ...PRESETS[shape === 'heart' ? 'hearts' : 'particles'], shape, size: [size, size] };
+  const total = line.querySelectorAll('.ch').length;
+  const nodes = [];
+  for (let i = 0; i < n; i++) {
+    const idx = 6 + Math.floor(i * (total - 12) / n);
+    const next = colorfulPalette();
+    const p = mk(ps, next, undefined);
+    p.size = size * rf(0.8, 1.2); p.x = rf(-4, 4); p.y = rf(-9, 3);
+    nodes.push(...mount(line, idx, [p]));
+  }
+  return nodes;
+}
+occlusionRow('oc-old', 'dot', 5, 14);
+occlusionRow('oc-new', 'heart', 8, 14);
+
+// ============================================================================
+// 5. 排版不变量：挂了粒子的行，字符位置 / 行高 / 行内宽度都不许变
+// ============================================================================
+(function checks() {
+  const host = document.getElementById('row-particles');
+  const line = buildLine(host, CODE);
+  const before = {
+    lineH: line.getBoundingClientRect().height,
+    rects: [...line.querySelectorAll('.ch')].map(c => {
+      const r = c.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(v => Math.round(v * 100) / 100);
+    }),
+    lineW: line.getBoundingClientRect().width,
+  };
+  mount(line, 6, spawnBurst('particles'));
+  mount(line, 6, spawnBurst('hearts'));
+  const after = {
+    lineH: line.getBoundingClientRect().height,
+    rects: [...line.querySelectorAll('.ch')].map(c => {
+      const r = c.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(v => Math.round(v * 100) / 100);
+    }),
+    lineW: line.getBoundingClientRect().width,
+  };
+  const same = JSON.stringify(before.rects) === JSON.stringify(after.rects);
+  const mark = ok => ok ? '<span class="ok">✅ 通过</span>' : '<span class="bad">❌ 变了</span>';
+  document.getElementById('checks').innerHTML = [
+    `逐字符位置（挂粒子前 vs 后，共 ${before.rects.length} 个字符）：${mark(same)}`,
+    `行高：${before.lineH}px → ${after.lineH}px　${mark(before.lineH === after.lineH)}`,
+    `行内宽度：${before.lineW}px → ${after.lineW}px　${mark(before.lineW === after.lineW)}`,
+    '',
+    `测量口径：粒子盒子 0×0（width/height 同时给出时 VS Code 会自动补 display:inline-block），`,
+    `爱心靠字形溢出盒子显示、圆点靠 box-shadow 从盒子四边扩散，两者都不产生行内尺寸。`,
+    `若把 width/height 去掉让它自撑，上面三项会立刻全红——这条不变量是「特效不干扰打字」的底线。`,
+  ].join('\n');
+})();
+
+// ============================================================================
+// 6. 交互：播放打字 / 定格 / 主题
+// ============================================================================
+let raf = 0, live = [];
+document.getElementById('freeze').onclick = () => {
+  cancelAnimationFrame(raf); live.forEach(n => n.forEach(s => s.remove()));
+  live = []; frozen.forEach(f => f.nodes.forEach(n => n.remove()));
+  for (const f of frozen) {
+    const line = f.line;
+    f.nodes = mount(line, 6, spawnBurst(f.name));
+    for (let i = 0; i < 10; i++) step(f.nodes);
+  }
+};
+document.getElementById('play').onclick = () => {
+  cancelAnimationFrame(raf);
+  const burst = () => {
+    const f = frozen[Math.floor(rnd() * frozen.length)];
+    const nodes = mount(f.line, 6, spawnBurst(f.name));
+    live.push(nodes);
+    if (live.length > 6) live.shift().forEach(s => s.remove());
+  };
+  let last = 0, acc = 0;
+  const tick = t => {
+    const dt = last ? Math.min((t - last) / (1000 / 60), 6) : 1; last = t;
+    acc += dt;
+    if (acc > 9) { acc = 0; burst(); }
+    live = live.filter(nodes => {
+      step(nodes, dt);
+      if (nodes.every(s => s._p.alpha < 0.05)) { nodes.forEach(s => s.remove()); return false; }
+      return true;
+    });
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+};
+document.getElementById('theme').onclick = () => document.body.classList.toggle('dark');
+</script>
+</body>
+</html>
