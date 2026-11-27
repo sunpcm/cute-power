@@ -1,13 +1,36 @@
-# Changelog
+# cute-power Changelog
 
 本项目的所有重要变更都会记录在此文件。
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-> **版本线说明**：0.3.0 起本项目只做 macOS 菜单栏 App。
-> `0.1.x` 是已停止维护的 VS Code 扩展（终止于 0.1.1），`0.2.x` 与 `0.3.x` 都是 macOS App。
-> 历史条目保留原样。
+> **版本线说明**：cute-power 从本文件的 `0.1.0` 开始。`0.3.0` 至 `0.7.0`
+> 是上游 [sqlsec/powermode-mac](https://github.com/sqlsec/powermode-mac) 的历史，
+> 保留用于追溯粒子、菜单位置与系统级取点实现。上游更早的 VS Code 扩展历史也原样保留。
+
+## cute-power 0.1.0 · 2026-11-28
+
+cute-power 首个公开派生版本，应用显示名与包标识切换到新项目。
+
+### 新增
+
+- 原生中文试打窗口 `HeiziTryWindow`：使用 `NSTextView` 保留系统拼音、候选和选词流程。
+- 最终 `insertText` 上屏才计数，多字中文提交只回调一次；非空 marked text 不触发反馈。
+- 退格仅在文本真实减少时轻反馈，超长插入、粘贴和撤销不制造连续留爪。
+- 焦点、窗口、快捷键和用户插入符导航通知重置；输入本身造成的 selection 变化不重置。
+- 试打窗口回调 Cocoa 全局屏幕坐标，不依赖全局辅助功能授权。
+- 内置按 8 次确认上屏计节奏，多字提交算一次；系统级按 8 次可观测合格物理击键计节奏，无法区分中文候选选词；两者相邻事件均不超过 2 秒。
+- 试打窗口由外部模型更新进度，不自行判断探头。
+- “重新试打”入口使用原生控件、系统语义颜色和明暗外观。
+- 本地 IME 合成行为测试与真实输入法手工复测说明。
+
+### 变更
+
+- App 产物改为 `build/CutePower.app`，可执行文件为 `CutePower`。
+- Bundle ID 改为 `io.github.sunpcm.cute-power`，显示名改为 `cute-power`。
+- 构建脚本增加系统文件锁、独立暂存装配、最低系统版本与架构目标、Mach-O 部署版本校验、严格 ad-hoc 签名校验和失败退出；App 与 DMG 构建不会互相擦除。
+- README 与贡献指南改为 cute-power 的构建、权限、隐私和中文输入节奏说明。
 
 ## [0.7.0] - 2026-09-11
 
