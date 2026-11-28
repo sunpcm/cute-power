@@ -5,8 +5,15 @@ struct HeiziPawMark {
     let center: CGPoint
     let bornAt: TimeInterval
     let gentle: Bool
+    let settings: MotionSettings
 
-    var duration: TimeInterval { gentle ? 0.42 : 0.62 }
+    var duration: TimeInterval {
+        let configured = Self.clamped(
+            settings.pawDuration,
+            to: MotionSettings.pawDurationRange
+        )
+        return gentle ? configured * (0.42 / 0.62) : configured
+    }
 
     func opacity(at now: TimeInterval) -> CGFloat {
         let age = max(0, now - bornAt)
@@ -21,16 +28,30 @@ struct HeiziPawMark {
         let age = max(0, now - bornAt)
         let entrance = min(1, age / 0.12)
         let eased = 1 - pow(1 - entrance, 3)
-        let base: CGFloat = gentle ? 13 : 19
+        let configured = Self.clamped(
+            settings.pawSize,
+            to: MotionSettings.pawSizeRange
+        )
+        let base = configured * (gentle ? 13 / 19 : 1)
         return base * (0.88 + 0.12 * eased)
+    }
+
+    private static func clamped(_ value: Double, to range: ClosedRange<Double>) -> CGFloat {
+        CGFloat(min(max(value, range.lowerBound), range.upperBound))
     }
 }
 
 struct HeiziPeekMark {
     let rect: CGRect
     let bornAt: TimeInterval
+    let settings: MotionSettings
 
-    var duration: TimeInterval { 2.4 }
+    var duration: TimeInterval {
+        min(
+            max(settings.headDuration, MotionSettings.headDurationRange.lowerBound),
+            MotionSettings.headDurationRange.upperBound
+        )
+    }
 
     func progress(at now: TimeInterval) -> CGFloat {
         let age = max(0, now - bornAt)
@@ -58,16 +79,35 @@ struct HeiziVisualState {
         !paws.isEmpty || peek != nil
     }
 
-    mutating func addPaw(at center: CGPoint, gentle: Bool, now: TimeInterval) {
-        paws.append(HeiziPawMark(center: center, bornAt: now, gentle: gentle))
+    mutating func addPaw(at center: CGPoint,
+                         gentle: Bool,
+                         now: TimeInterval,
+                         settings: MotionSettings = MotionSettings()) {
+        paws.append(
+            HeiziPawMark(
+                center: center,
+                bornAt: now,
+                gentle: gentle,
+                settings: settings
+            )
+        )
         if paws.count > maximumPawCount {
             paws.removeFirst(paws.count - maximumPawCount)
         }
     }
 
-    mutating func addPeek(above anchor: CGPoint, in canvas: CGRect, now: TimeInterval) {
-        guard let rect = Self.peekRect(above: anchor, in: canvas) else { return }
-        peek = HeiziPeekMark(rect: rect, bornAt: now)
+    mutating func addPeek(above anchor: CGPoint,
+                          in canvas: CGRect,
+                          now: TimeInterval,
+                          settings: MotionSettings = MotionSettings()) {
+        guard let rect = Self.peekRect(
+            above: anchor,
+            in: canvas,
+            settings: settings
+        ) else {
+            return
+        }
+        peek = HeiziPeekMark(rect: rect, bornAt: now, settings: settings)
     }
 
     mutating func prune(at now: TimeInterval) {
@@ -103,7 +143,9 @@ struct HeiziVisualState {
         return false
     }
 
-    func draw(in context: CGContext, now: TimeInterval) {
+    func draw(in context: CGContext,
+              now: TimeInterval,
+              theme: MotionThemeStore? = nil) {
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
 
@@ -113,7 +155,8 @@ struct HeiziVisualState {
                 center: paw.center,
                 size: paw.size(at: now),
                 rotation: 0,
-                opacity: paw.opacity(at: now)
+                opacity: paw.opacity(at: now),
+                image: theme?.image(for: .paw)
             )
         }
 
@@ -122,14 +165,25 @@ struct HeiziVisualState {
                 in: context,
                 rect: peek.rect,
                 progress: peek.progress(at: now),
-                opacity: peek.opacity(at: now)
+                opacity: peek.opacity(at: now),
+                image: theme?.image(for: .head)
             )
         }
     }
 
-    private static func peekRect(above anchor: CGPoint, in canvas: CGRect) -> CGRect? {
-        let width = min(96, max(0, canvas.width - 4))
-        let height = min(60, max(0, anchor.y - canvas.minY - 6))
+    private static func peekRect(above anchor: CGPoint,
+                                 in canvas: CGRect,
+                                 settings: MotionSettings) -> CGRect? {
+        let configuredWidth = CGFloat(
+            min(
+                max(settings.headSize, MotionSettings.headSizeRange.lowerBound),
+                MotionSettings.headSizeRange.upperBound
+            )
+        )
+        let width = min(configuredWidth, max(0, canvas.width - 4))
+        let availableHeight = max(0, anchor.y - canvas.minY - 6)
+        // The original 96 x 60 peek area remains the default visual anchor.
+        let height = min(configuredWidth * (60 / 96), availableHeight)
         guard width >= 24, height >= 20 else { return nil }
 
         let preferredY = anchor.y - height - 6
@@ -145,9 +199,19 @@ struct HeiziVisualState {
 enum HeiziArtworkGeometry {
     /// Moves the paw slightly above the caret so it does not cover the text or
     /// an IME candidate row, while keeping the complete mark on screen.
-    static func pawPoint(above caret: CGPoint, in canvas: CGRect, gentle: Bool) -> CGPoint {
-        let upwardOffset: CGFloat = gentle ? 6 : 12
-        let inset: CGFloat = 12
+    static func pawPoint(above caret: CGPoint,
+                         in canvas: CGRect,
+                         gentle: Bool,
+                         settings: MotionSettings = MotionSettings()) -> CGPoint {
+        let configuredSize = CGFloat(
+            min(
+                max(settings.pawSize, MotionSettings.pawSizeRange.lowerBound),
+                MotionSettings.pawSizeRange.upperBound
+            )
+        )
+        let visualSize = configuredSize * (gentle ? 13 / 19 : 1)
+        let upwardOffset = max(gentle ? 6 : 12, visualSize / 2 + 2)
+        let inset = max(12, visualSize / 2 + 2)
         let minX = canvas.minX + inset
         let maxX = max(minX, canvas.maxX - inset)
         let minY = canvas.minY + inset

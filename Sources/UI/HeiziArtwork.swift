@@ -22,9 +22,22 @@ enum HeiziArtwork {
                         center: CGPoint,
                         size: CGFloat,
                         rotation: CGFloat,
-                        opacity: CGFloat) {
+                        opacity: CGFloat,
+                        image: CGImage? = nil) {
         let alpha = clamped(opacity)
         guard size > 0, alpha > 0 else { return }
+
+        if let image {
+            drawImage(
+                image,
+                in: ctx,
+                center: center,
+                size: CGSize(width: size, height: size),
+                rotation: rotation,
+                opacity: alpha
+            )
+            return
+        }
 
         ctx.saveGState()
         defer { ctx.restoreGState() }
@@ -93,7 +106,8 @@ enum HeiziArtwork {
     static func drawPeek(in ctx: CGContext,
                          rect: CGRect,
                          progress: CGFloat,
-                         opacity: CGFloat) {
+                         opacity: CGFloat,
+                         image: CGImage? = nil) {
         let alpha = clamped(opacity)
         let phase = clamped(progress)
         guard rect.width > 0, rect.height > 0, alpha > 0,
@@ -103,6 +117,23 @@ enum HeiziArtwork {
         let exit = smoothstep(clamped((phase - 0.76) / 0.24))
         let visible = min(enter, 1 - exit)
         guard visible > 0 else { return }
+
+        if let image {
+            let imageCenter = CGPoint(
+                x: rect.midX + (1 - visible) * rect.width,
+                y: rect.midY + (1 - visible) * rect.height * 0.26
+            )
+            drawImage(
+                image,
+                in: ctx,
+                center: imageCenter,
+                size: rect.size,
+                rotation: 0,
+                opacity: alpha * visible,
+                clip: rect
+            )
+            return
+        }
 
         let faceSize = min(rect.width * 0.46, rect.height * 0.92)
         guard faceSize > 1 else { return }
@@ -216,6 +247,55 @@ enum HeiziArtwork {
         ctx.addPath(mouth)
         ctx.strokePath()
         ctx.restoreGState()
+    }
+
+    /// Draws an imported bitmap in the y-down coordinate space used by the
+    /// overlay and the artwork preview. Aspect ratio and source alpha are
+    /// preserved, and the whole bitmap stays inside the optional clip rect.
+    private static func drawImage(_ image: CGImage,
+                                  in ctx: CGContext,
+                                  center: CGPoint,
+                                  size: CGSize,
+                                  rotation: CGFloat,
+                                  opacity: CGFloat,
+                                  clip: CGRect? = nil) {
+        guard image.width > 0,
+              image.height > 0,
+              size.width > 0,
+              size.height > 0,
+              opacity > 0
+        else {
+            return
+        }
+
+        let sourceAspect = CGFloat(image.width) / CGFloat(image.height)
+        let targetAspect = size.width / size.height
+        let drawSize: CGSize
+        if sourceAspect > targetAspect {
+            drawSize = CGSize(width: size.width, height: size.width / sourceAspect)
+        } else {
+            drawSize = CGSize(width: size.height * sourceAspect, height: size.height)
+        }
+
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        if let clip {
+            ctx.clip(to: clip)
+        }
+        ctx.interpolationQuality = .high
+        ctx.setAlpha(opacity)
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: rotation)
+        ctx.translateBy(x: -drawSize.width / 2, y: -drawSize.height / 2)
+
+        // The host and preview contexts use y-down coordinates while bitmap
+        // rows are naturally top-down. Flip only the image's local y axis.
+        ctx.translateBy(x: 0, y: drawSize.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(
+            image,
+            in: CGRect(origin: .zero, size: drawSize)
+        )
     }
 
     private static func clamped(_ value: CGFloat) -> CGFloat {

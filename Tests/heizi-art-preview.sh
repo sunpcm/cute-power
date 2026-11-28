@@ -4,7 +4,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-output_path="${1:-$repo_root/docs/heizi-demo.gif}"
+output_path="${1:-$repo_root/docs/typing-demo.gif}"
 output_dir="$(dirname "$output_path")"
 mkdir -p "$output_dir"
 
@@ -25,6 +25,6 @@ swiftc -O -swift-version 5 \
 
 "$tmp/heizi-art-preview" "$output_path"
 if [[ "$(stat -f%z "$output_path")" -gt 1048576 ]]; then
-  echo "heizi-demo.gif exceeds 1 MiB" >&2
+  echo "typing-demo.gif exceeds 1 MiB" >&2
   exit 1
 fi

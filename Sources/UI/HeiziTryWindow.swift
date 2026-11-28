@@ -1,6 +1,6 @@
 //
 //  HeiziTryWindow.swift
-//  小黑子爪印 —— 原生中文试打窗口
+//  cute power —— 原生中文试打窗口
 //
 //  这个窗口不读取全局按键，也不依赖辅助功能授权。它让系统输入法直接写入
 //  NSTextView，因此拼音、候选和最终选字都保留 macOS 原本的行为。
@@ -18,6 +18,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     private let onPulse: PulseHandler
     private let onReset: ResetHandler
+    private let onOpenMotionStudio: () -> Void
 
     private var window: NSWindow?
     private var editor: HeiziTryTextView?
@@ -27,9 +28,12 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private var isClearingEditor = false
     private var lastResetUptime: TimeInterval = -.greatestFiniteMagnitude
 
-    init(onPulse: @escaping PulseHandler, onReset: @escaping ResetHandler) {
+    init(onPulse: @escaping PulseHandler,
+         onReset: @escaping ResetHandler,
+         onOpenMotionStudio: @escaping () -> Void) {
         self.onPulse = onPulse
         self.onReset = onReset
+        self.onOpenMotionStudio = onOpenMotionStudio
         super.init()
     }
 
@@ -64,7 +68,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "小黑子"
+        window.title = "cute power"
         window.minSize = NSSize(width: 520, height: 420)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -86,7 +90,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             content.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
         ])
 
-        let prompt = NSTextField(labelWithString: "连续确认 8 次，小黑子会探头")
+        let prompt = NSTextField(labelWithString: "连续确认 8 次，cute power 会探头")
         prompt.font = .systemFont(ofSize: 15, weight: .medium)
         prompt.textColor = .labelColor
 
@@ -120,10 +124,20 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         resetButton.bezelStyle = .rounded
         resetButton.controlSize = .large
 
+        let studioButton = NSButton(
+            title: "动效工作台",
+            target: self,
+            action: #selector(openMotionStudio)
+        )
+        studioButton.bezelStyle = .rounded
+        studioButton.controlSize = .large
+
         let footerSpacer = NSView()
         footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let footer = NSStackView(views: [progress, footerSpacer, resetButton])
+        let footer = NSStackView(
+            views: [progress, footerSpacer, studioButton, resetButton]
+        )
         footer.orientation = .horizontal
         footer.alignment = .centerY
         footer.spacing = 12
@@ -153,6 +167,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
 
             resetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
+            studioButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
         ])
 
         editor.onCommittedInsertion = { [weak self] in
@@ -276,8 +291,12 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             ? .controlAccentColor
             : .secondaryLabelColor
         progressLabel?.setAccessibilityValue(
-            displayedPeek ? "8 次确认，小黑子已探头" : "\(displayedStreak) 次确认"
+            displayedPeek ? "8 次确认，cute power 已探头" : "\(displayedStreak) 次确认"
         )
+    }
+
+    @objc private func openMotionStudio() {
+        onOpenMotionStudio()
     }
 
     @objc private func clearTrial() {

@@ -3,6 +3,7 @@ import AppKit
 protocol MenuBarActions: AnyObject {
     func toggleEnabled()
     func openTryWindow()
+    func openMotionStudio()
     func requestAccessibilityPermission()
     func recheckAccessibilityPermission()
 }
@@ -27,13 +28,14 @@ final class MenuBarController: NSObject {
     }
 
     private func buildMenu() {
-        let title = NSMenuItem(title: "Cute Power · 小黑子", action: nil, keyEquivalent: "")
+        let title = NSMenuItem(title: "cute power", action: nil, keyEquivalent: "")
         title.isEnabled = false
         menu.addItem(title)
         menu.addItem(.separator())
 
-        toggleItem = addItem("暂停小黑子", action: #selector(handleToggleEnabled))
+        toggleItem = addItem("暂停 cute power", action: #selector(handleToggleEnabled))
         addItem("打开试打窗口", action: #selector(handleOpenTryWindow))
+        addItem("动效工作台", action: #selector(handleOpenMotionStudio))
         menu.addItem(.separator())
 
         accessibilityItem = addItem(
@@ -61,7 +63,7 @@ final class MenuBarController: NSObject {
     }
 
     func render(_ state: MenuBarState) {
-        toggleItem.title = state.enabled ? "暂停小黑子" : "开启小黑子"
+        toggleItem.title = state.enabled ? "暂停 cute power" : "开启 cute power"
         toggleItem.state = state.enabled ? .on : .off
         accessibilityItem.state = state.accessibilityGranted ? .on : .off
         refreshIcon(state)
@@ -70,14 +72,14 @@ final class MenuBarController: NSObject {
     private func refreshIcon(_ state: MenuBarState) {
         statusItem.button?.image = NSImage(
             systemSymbolName: state.enabled ? "pawprint.fill" : "pawprint",
-            accessibilityDescription: "Cute Power 小黑子"
+            accessibilityDescription: "cute power"
         )
 
-        var lines = [state.enabled ? "小黑子已开启" : "小黑子已暂停"]
+        var lines = [state.enabled ? "cute power 已开启" : "cute power 已暂停"]
         if !state.accessibilityGranted {
             lines.append("全局反馈未授权，可在菜单中主动请求辅助功能")
         }
-        statusItem.button?.toolTip = "Cute Power · 小黑子\n" + lines.joined(separator: "\n")
+        statusItem.button?.toolTip = "cute power\n" + lines.joined(separator: "\n")
     }
 
     @objc private func handleToggleEnabled() {
@@ -86,6 +88,10 @@ final class MenuBarController: NSObject {
 
     @objc private func handleOpenTryWindow() {
         actions?.openTryWindow()
+    }
+
+    @objc private func handleOpenMotionStudio() {
+        actions?.openMotionStudio()
     }
 
     @objc private func handleRequestAccessibility() {

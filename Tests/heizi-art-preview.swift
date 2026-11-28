@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
 
 let outputPath = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1]
-    : "docs/heizi-demo.gif"
+    : "docs/typing-demo.gif"
 
 let width = 600
 let height = 280
@@ -92,7 +92,7 @@ func stencilPaw(in ctx: CGContext,
                          opacity: opacity)
 }
 
-let text = "小黑子今天真乖呀"
+let text = "cute power 今天真乖呀"
 let textFontSize: CGFloat = 29
 let textOrigin = CGPoint(x: 66, y: 171)
 
@@ -128,7 +128,7 @@ for frame in 0..<frameCount {
     ctx.addPath(panelPath)
     ctx.strokePath()
 
-    drawText("小黑子试打", in: ctx, at: CGPoint(x: 50, y: 48),
+    drawText("cute power 试打", in: ctx, at: CGPoint(x: 50, y: 48),
              size: 20, weight: .semibold, color: paperInk)
 
     let typedCount = min(text.count, max(0, (frame + 2) / 3))

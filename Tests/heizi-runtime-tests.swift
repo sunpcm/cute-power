@@ -8,6 +8,8 @@ enum HeiziRuntimeTests {
         testMergeAndBackspace()
         testTimeoutAndReset()
         testPeekBoundsAndLifecycle()
+        testConfiguredMotionBounds()
+        testHeadImageFullAspectAndOrientation()
         testSecureSubtreeTraversal()
         testIdleOverlayFramePolicy()
         print("heizi-runtime-tests: PASS")
@@ -86,6 +88,10 @@ enum HeiziRuntimeTests {
         let nearEdgeRect = visual.peek?.rect
         require(nearEdgeRect != nil, "peek is created near screen edge")
         require(canvas.contains(nearEdgeRect!), "peek remains inside screen bounds")
+        require(
+            nearEdgeRect?.width == 96 && nearEdgeRect?.height == 60,
+            "legacy peek keeps the 96 x 60 default aspect"
+        )
         require(visual.isAnimating(at: 5.5), "peek remains animated through lifecycle")
         require(!visual.isAnimating(at: 8), "peek stops after bounded lifecycle")
 
@@ -94,6 +100,137 @@ enum HeiziRuntimeTests {
 
         visual.addPeek(above: CGPoint(x: 20, y: 4), in: canvas, now: 9)
         require(visual.peek == nil, "peek stays suppressed when there is no room above")
+    }
+
+    private static func testConfiguredMotionBounds() {
+        var settings = MotionSettings()
+        settings.pawSize = 64
+        settings.headSize = 160
+        settings.pawDuration = 2
+        settings.headDuration = 5
+
+        let canvas = CGRect(x: 0, y: 0, width: 320, height: 240)
+        var visual = HeiziVisualState()
+        visual.addPaw(
+            at: CGPoint(x: 100, y: 100),
+            gentle: false,
+            now: 10,
+            settings: settings
+        )
+        require(
+            abs((visual.paws.first?.size(at: 10.2) ?? 0) - 64) < 0.01,
+            "configured paw reaches its requested size"
+        )
+        require(visual.isAnimating(at: 11.9), "configured paw uses its duration")
+        require(!visual.isAnimating(at: 12.01), "configured paw expires on time")
+
+        visual.addPeek(
+            above: CGPoint(x: 0, y: 230),
+            in: canvas,
+            now: 20,
+            settings: settings
+        )
+        guard let rect = visual.peek?.rect else {
+            require(false, "configured peek is created with enough room")
+            return
+        }
+        require(rect.width == 160, "configured head width is applied")
+        require(abs(rect.height - 100) < 0.01, "head area preserves the 60 / 96 ratio")
+        require(canvas.contains(rect), "configured peek stays on screen")
+        require(visual.isAnimating(at: 24.9), "configured peek uses its duration")
+        require(!visual.isAnimating(at: 25.01), "configured peek expires on time")
+
+        let clamped = HeiziArtworkGeometry.pawPoint(
+            above: CGPoint(x: -10, y: 1),
+            in: canvas,
+            gentle: false,
+            settings: settings
+        )
+        require(clamped.x == 34 && clamped.y == 34, "large paw remains inside its visual bounds")
+    }
+
+    private static func testHeadImageFullAspectAndOrientation() {
+        let redTopBlueBottom: [UInt8] = [
+            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ]
+        guard let provider = CGDataProvider(data: Data(redTopBlueBottom) as CFData),
+              let image = CGImage(
+                width: 4,
+                height: 2,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: 16,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(
+                    rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+                ),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            require(false, "head image fixture can be created")
+            return
+        }
+
+        let width = 160
+        let height = 120
+        let bytesPerRow = width * 4
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            require(false, "head image destination can be created")
+            return
+        }
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        HeiziArtwork.drawPeek(
+            in: context,
+            rect: CGRect(x: 20, y: 20, width: 96, height: 60),
+            progress: 0.70,
+            opacity: 1,
+            image: image
+        )
+
+        guard let data = context.data else {
+            require(false, "head image capture exposes pixels")
+            return
+        }
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        func pixel(_ x: Int, _ y: Int) -> (red: UInt8, green: UInt8, blue: UInt8, alpha: UInt8) {
+            let offset = y * bytesPerRow + x * 4
+            return (
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3]
+            )
+        }
+
+        let topInside = pixel(22, 30)
+        let bottomInside = pixel(114, 70)
+        let topMargin = pixel(22, 22)
+        require(
+            topInside.red > 240 && topInside.alpha > 240,
+            "wide head image reaches the complete left edge while fully visible"
+        )
+        require(
+            bottomInside.blue > 240 && bottomInside.alpha > 240,
+            "wide head image reaches the complete right edge while fully visible"
+        )
+        require(topMargin.alpha == 0, "head image preserves its source aspect ratio")
+        require(
+            topInside.red > topInside.blue && bottomInside.blue > bottomInside.red,
+            "head image top and bottom rows keep their intended y direction"
+        )
     }
 
     private static func testSecureSubtreeTraversal() {

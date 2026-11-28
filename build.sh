@@ -1,10 +1,11 @@
 #!/bin/bash
-# 构建 cute-power。
+# 构建 cute power。
 #
 # 用法：
 #   ./build.sh          构建到 build/CutePower.app
 #   ./build.sh --run    构建后启动
 #   ./build.sh --dmg    构建并额外生成 dmg
+#   ./build.sh --universal 构建 Apple Silicon + Intel 通用包
 #   ./build.sh --help   显示帮助
 #
 # 产物使用 ad-hoc 签名，不读取或申请开发者证书。
@@ -42,6 +43,7 @@ DMG_TMP=""
 
 RUN_AFTER_BUILD=false
 MAKE_DMG=false
+MAKE_UNIVERSAL=false
 
 usage() {
   cat <<'EOF'
@@ -49,6 +51,7 @@ usage() {
   ./build.sh          构建到 build/CutePower.app
   ./build.sh --run    构建后启动
   ./build.sh --dmg    构建并额外生成 dmg
+  ./build.sh --universal [--dmg] 构建 arm64 + x86_64 通用包
   ./build.sh --help   显示帮助
 EOF
 }
@@ -81,6 +84,9 @@ for argument in "$@"; do
     --dmg)
       MAKE_DMG=true
       ;;
+    --universal)
+      MAKE_UNIVERSAL=true
+      ;;
     --help|-h)
       usage
       exit 0
@@ -94,7 +100,7 @@ for argument in "$@"; do
 done
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "错误：cute-power 只能在 macOS 上构建。" >&2
+  echo "错误：cute power 只能在 macOS 上构建。" >&2
   exit 1
 fi
 
@@ -104,6 +110,10 @@ for tool in swiftc codesign /usr/libexec/PlistBuddy; do
     exit 1
   fi
 done
+if [[ "$MAKE_UNIVERSAL" == true ]] && ! command -v lipo >/dev/null 2>&1; then
+  echo "错误：找不到 lipo，无法生成 Universal 包。" >&2
+  exit 1
+fi
 if [[ "$MAKE_DMG" == true ]] && ! command -v hdiutil >/dev/null 2>&1; then
   echo "错误：找不到 hdiutil，无法生成 dmg。" >&2
   exit 1
@@ -122,23 +132,52 @@ if [[ -z "$BUILD_ARCH" || -z "$MIN_MACOS" ]]; then
   echo "错误：无法确定本机架构或最低 macOS 版本。" >&2
   exit 1
 fi
-swiftc -O -swift-version 5 \
-  -target "${BUILD_ARCH}-apple-macosx${MIN_MACOS}" \
-  -framework AppKit -framework ApplicationServices \
-  -framework CoreGraphics -framework CoreText \
-  -o "$STAGE/Contents/MacOS/${APP_NAME}" \
-  Sources/App/*.swift \
-  Sources/Core/*.swift \
-  Sources/Caret/*.swift \
-  Sources/UI/*.swift
 
-ACTUAL_MINOS="$(
-  xcrun vtool -show-build "$STAGE/Contents/MacOS/${APP_NAME}" \
-    | awk '$1 == "minos" { print $2; exit }'
-)"
-if [[ "$ACTUAL_MINOS" != "$MIN_MACOS" ]]; then
-  echo "错误：Mach-O 最低 macOS 版本为 ${ACTUAL_MINOS:-未知}，预期 ${MIN_MACOS}。" >&2
-  exit 1
+compile_binary() {
+  local target_arch="$1"
+  local output_path="$2"
+
+  swiftc -O -swift-version 5 \
+    -target "${target_arch}-apple-macosx${MIN_MACOS}" \
+    -framework AppKit -framework ApplicationServices \
+    -framework CoreGraphics -framework CoreText \
+    -o "$output_path" \
+    Sources/App/*.swift \
+    Sources/Core/*.swift \
+    Sources/Caret/*.swift \
+    Sources/UI/*.swift
+}
+
+verify_minos() {
+  local binary_path="$1"
+  local expected_arch="$2"
+  local actual_minos
+  actual_minos="$(
+    xcrun vtool -arch "$expected_arch" -show-build "$binary_path" \
+      | awk '$1 == "minos" { print $2; exit }'
+  )"
+  if [[ "$actual_minos" != "$MIN_MACOS" ]]; then
+    echo "错误：${expected_arch} slice 的最低 macOS 版本为 ${actual_minos:-未知}，预期 ${MIN_MACOS}。" >&2
+    return 1
+  fi
+}
+
+if [[ "$MAKE_UNIVERSAL" == true ]]; then
+  ARM_SLICE="$STAGE/Contents/MacOS/.${APP_NAME}.arm64"
+  INTEL_SLICE="$STAGE/Contents/MacOS/.${APP_NAME}.x86_64"
+  compile_binary "arm64" "$ARM_SLICE"
+  compile_binary "x86_64" "$INTEL_SLICE"
+  verify_minos "$ARM_SLICE" "arm64"
+  verify_minos "$INTEL_SLICE" "x86_64"
+  lipo -create "$ARM_SLICE" "$INTEL_SLICE" \
+    -output "$STAGE/Contents/MacOS/${APP_NAME}"
+  lipo "$STAGE/Contents/MacOS/${APP_NAME}" -verify_arch arm64 x86_64
+  verify_minos "$STAGE/Contents/MacOS/${APP_NAME}" "arm64"
+  verify_minos "$STAGE/Contents/MacOS/${APP_NAME}" "x86_64"
+  rm -f "$ARM_SLICE" "$INTEL_SLICE"
+else
+  compile_binary "$BUILD_ARCH" "$STAGE/Contents/MacOS/${APP_NAME}"
+  verify_minos "$STAGE/Contents/MacOS/${APP_NAME}" "$BUILD_ARCH"
 fi
 
 echo "==> 装配 App"
@@ -149,10 +188,14 @@ cp Resources/MenuBarIcon.png Resources/MenuBarIcon@2x.png "$STAGE/Contents/Resou
 DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$STAGE/Contents/Info.plist")"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE/Contents/Info.plist")"
 EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$STAGE/Contents/Info.plist")"
-if [[ "$DISPLAY_NAME" != "cute-power" \
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE/Contents/Info.plist")"
+BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$STAGE/Contents/Info.plist")"
+if [[ "$DISPLAY_NAME" != "cute power" \
    || "$BUNDLE_ID" != "io.github.sunpcm.cute-power" \
-   || "$EXECUTABLE" != "CutePower" ]]; then
-  echo "错误：App 元数据不符合 cute-power 的发布约定。" >&2
+   || "$EXECUTABLE" != "CutePower" \
+   || "$VERSION" != "0.2.0" \
+   || "$BUILD_NUMBER" != "2" ]]; then
+  echo "错误：App 元数据不符合 cute power 0.2.0 (2) 的发布约定。" >&2
   exit 1
 fi
 
@@ -174,7 +217,6 @@ if ! mv "$STAGE" "$APP"; then
 fi
 rm -rf "$PREVIOUS_APP"
 
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 echo "==> 完成：${APP}（版本 ${VERSION}，$(du -sh "$APP" | cut -f1)）"
 
 if [[ "$MAKE_DMG" == true ]]; then
@@ -184,7 +226,7 @@ if [[ "$MAKE_DMG" == true ]]; then
   ln -s /Applications "$DMG_ROOT/Applications"
   DMG_TMP="build/.${APP_NAME}-${VERSION}.$$.dmg"
   DMG_FINAL="build/${APP_NAME}-${VERSION}.dmg"
-  hdiutil create -volname "Cute Power" -srcfolder "$DMG_ROOT" \
+  hdiutil create -volname "cute power" -srcfolder "$DMG_ROOT" \
     -ov -format UDZO "$DMG_TMP" >/dev/null
   mv -f "$DMG_TMP" "$DMG_FINAL"
   echo "==> dmg：${DMG_FINAL}"

@@ -1,6 +1,6 @@
 //
 //  AuthorizationPrompt.swift
-//  Power Mode —— 辅助功能授权引导面板
+//  cute power —— 辅助功能授权引导面板
 //
 //  首次启动未授权时弹出的引导窗。它不是一次性的 NSAlert，而是一个会「跟着授权进度走」
 //  的小面板，有三个阶段：
@@ -93,19 +93,20 @@ final class AuthorizationPrompt: NSObject {
 
     /// 说明态：讲清楚为什么需要授权 + 两个按钮。
     private func buildExplanation(in view: NSView) {
-        let title = NSTextField(labelWithString: "Power Mode 需要「辅助功能」权限")
+        let title = NSTextField(labelWithString: "cute power 需要「辅助功能」权限")
         title.font = .boldSystemFont(ofSize: 15)
         title.textColor = .labelColor
         title.frame = NSRect(x: 24, y: 264, width: 432, height: 22)
 
         let body = NSTextField(wrappingLabelWithString: """
-            Power Mode 通过「全局监听键盘按键」来感知你正在打字，从而在插入点迸发特效。
+            cute power 通过「全局监听键盘按键」来感知你正在打字，
+            从而在其他 App 的插入点显示爪印和探头。
 
             macOS 出于隐私保护，规定任何程序要监听全局按键，都必须获得「辅助功能」授权
-            ——这是系统层面的硬性要求，并非 Power Mode 想读取你的输入内容。
+            ——这是系统层面的硬性要求，并非 cute power 想读取你的输入内容。
 
-            Power Mode 不记录、不上传任何按键内容，只看「有没有按下按键」。
-            未授权时特效不会生效。
+            cute power 不记录、不上传任何按键内容，只看「有没有按下按键」。
+            不授权时仍可正常使用试打和动效工作台，只是全局爪印与探头不会生效。
             """)
         body.font = .systemFont(ofSize: 12)
         body.textColor = .secondaryLabelColor
@@ -152,7 +153,7 @@ final class AuthorizationPrompt: NSObject {
         title.frame = NSRect(x: 24, y: 264, width: 432, height: 22)
 
         let hint = NSTextField(wrappingLabelWithString: """
-            在「隐私与安全性 → 辅助功能」里，找到 Power Mode，打开开关。
+            在「隐私与安全性 → 辅助功能」里，找到 cute power，打开开关。
 
             开好后切回这里——本面板会自动检测到授权，并显示成功提示。
             """)

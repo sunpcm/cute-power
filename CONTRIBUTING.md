@@ -1,37 +1,79 @@
 # 贡献指南
 
-cute-power 是一个从 [sqlsec/powermode-mac](https://github.com/sqlsec/powermode-mac) 公开派生的 macOS App，保留原项目的 MIT 许可。应用显示名为 cute-power，试打主题名为“小黑子”。
+cute power 是从 [sqlsec/powermode-mac](https://github.com/sqlsec/powermode-mac) 公开派生的 macOS App，保留 MIT 许可。应用显示名和所有用户可见品牌均为 `cute power`。
 
 ## 环境
 
 - macOS 12 或更高版本
-- Xcode Command Line Tools，提供 `swiftc` 与 `codesign`
+- Xcode Command Line Tools，提供 `swiftc`、`codesign` 与 `vtool`
 - Bash 3.2 或更高版本
 
-仓库不使用 Xcode 工程文件。`build.sh` 将 `Sources/` 编译为一个 App 二进制。
+仓库不使用 Xcode 工程文件。`build.sh` 把 `Sources/` 编译为一个 App 二进制，并按 `Info.plist` 固定 macOS 12 部署目标。
 
 ## 目录
 
 ```text
 Sources/App/       应用入口、菜单栏、偏好与系统级输入控制
-Sources/Core/      粒子、配色和预设
+Sources/Core/      节奏、视觉状态、主题存储与基础数据
 Sources/Caret/     系统级 AX 插入符定位
-Sources/UI/        叠加层、授权面板与原生中文试打窗口
+Sources/UI/        叠加层、原生中文试打窗口、动效工作台与绘制
 Resources/         Info.plist 和图标
-Tests/             离屏渲染预览与本地 IME 合成行为验证
+Tests/             离屏渲染、运行时和本地 IME 合成验证
+docs/              README 使用的离屏示意 GIF
 ```
 
-原生试打窗口定义在 `Sources/UI/HeiziTryWindow.swift`。源类名 `HeiziTryWindow` 是稳定的实现接口，产品名变更不要求重命名它。
+`HeiziTryWindow`、`HeiziVisualState`、`heizi-runtime-tests` 等文件名和类型名是兼容接口。品牌变化不要求改动它们。
 
-## 构建
+## 共同接口
+
+动效参数与主题存储由以下接口统一提供，全局反馈、试打窗口和动效工作台必须共享 `MotionThemeStore.shared`：
+
+```swift
+enum MotionPart: String, CaseIterable { case paw, head }
+
+struct MotionSettings: Codable, Equatable {
+    var pawSize: Double = 19
+    var headSize: Double = 96
+    var pawDuration: Double = 0.62
+    var headDuration: Double = 2.4
+}
+```
+
+参数范围：
+
+| 字段 | 范围 |
+| --- | --- |
+| `pawSize` | `8...64 pt` |
+| `headSize` | `40...160 pt`，表示探头区域宽度 |
+| `pawDuration` | `0.2...2 s` |
+| `headDuration` | `0.6...5 s` |
+
+`HeiziVisualState` 为旧调用保留默认参数。绘制时按部位读取 `MotionThemeStore` 图片，没有图片时分别回退内置矢量图。主题图片必须保持 alpha、原始方向和比例，猫头必须在插入点上方完成现有探出、停留和缩回，并受最大尺寸与屏幕边缘约束。
+
+`.cutepower` 主题包可携带替换图片。导入采用先验证后提交，失败时必须保留旧状态。图片只接受静态 PNG/JPEG，推荐透明 PNG。
+
+## 动效工作台
+
+工作台入口使用以下稳定签名：
+
+```swift
+MotionStudioWindow(
+    store: MotionThemeStore,
+    onTryTyping: @escaping () -> Void
+)
+```
+
+菜单与试打窗口打开同一个 `MotionStudioWindow` 实例。工作台预览必须构造真实 `HeiziVisualState`，并按同一时间线调用生产绘制路径。`--studio` 只打开工作台，普通启动仍打开试打窗口。
+
+## 构建与验证
 
 ```bash
+Tests/heizi-runtime-tests.sh
+Tests/heizi-ime-tests.sh
+Tests/render-preview.sh /tmp/cute-power-render-preview.png
+Tests/heizi-art-preview.sh /tmp/cute-power-demo.gif
 ./build.sh
-./build.sh --run
-./build.sh --dmg
 ```
-
-默认产物为 `build/CutePower.app`。脚本按本机架构和 `Info.plist` 的 `LSMinimumSystemVersion` 显式设置编译目标，并用 `xcrun vtool` 核对 Mach-O 的 `LC_BUILD_VERSION`。随后写入独立暂存 App、使用 ad-hoc 签名并执行 `codesign --verify --strict`。签名或部署版本校验失败必须让构建失败，不要捕获并忽略错误。同一工作树的 App 与 DMG 构建由持久锁文件上的系统 `lockf` 串行执行，失败时只清理本次暂存与备份。
 
 发布元数据必须保持：
 
@@ -40,46 +82,15 @@ Tests/             离屏渲染预览与本地 IME 合成行为验证
 | 产物 | `build/CutePower.app` |
 | 可执行文件 | `CutePower` |
 | Bundle ID | `io.github.sunpcm.cute-power` |
-| 显示名 | `cute-power` |
+| 显示名 | `cute power` |
+| 版本 | `0.2.0 (2)` |
 
-## 验证
-
-修改输入处理、计数边界或重置条件时运行：
-
-```bash
-Tests/heizi-runtime-tests.sh
-Tests/heizi-ime-tests.sh
-```
-
-节奏测试覆盖 8 次连续事件与 2 秒停顿；IME 测试使用真实隐藏窗口层级、合成 marked text 和 `insertText`，验证提交边界、插入点与自动重复。它们不能证明具体第三方中文输入法的候选 UI、快捷键或系统版本行为。涉及真实输入法变化时，按 README 中的手工步骤复测，并在交付说明中明确哪些结果是合成测试、哪些是真实输入法测试。
-
-修改粒子渲染时运行：
-
-```bash
-Tests/render-preview.sh /tmp/cute-power-render-preview.png
-Tests/heizi-art-preview.sh /tmp/cute-power-heizi-demo.gif
-```
-
-## 输入约定
-
-- 拼音与候选阶段属于 `setMarkedText`，不产生反馈。
-- 最终提交走 `insertText`，一次多字提交只产生一次反馈。
-- 退格只在文本长度真实减少时产生一次轻反馈；组合态内退格不计算。
-- 粘贴、撤销和超长插入不制造连续反馈。
-- 探头要求相邻事件间隔不超过 2 秒。内置试打按 8 次确认上屏计数，多字提交算一次；系统级按 8 次可观测合格物理击键计数，无法区分中文候选选词。
-- 试打窗口只显示 `updateStreak(_:didPeek:)` 的结果，不自行累计，也不自行判断探头。
-- 插入或输入法自身造成的 selection 变化不重置；窗口、焦点、快捷键和用户移动插入符时才重置。
-- 回调坐标使用 Cocoa 全局屏幕坐标，原点在主屏左下角。
-- 位置不可得时不要猜测或退回鼠标位置。
+构建脚本会核对部署版本、App 元数据和严格签名。修改输入处理、计数边界或重置条件时还要手工复测真实中文输入法的 marked text、候选选择、多字提交、退格与超长插入。修改主题时还要复测两个部位的替换、回退、导入失败回滚、透明图片方向和跨机器导入。
 
 ## 隐私约定
 
 - 不把试打正文写入文件、偏好、日志、缓存或网络请求。
 - 不保存历史试打样本。
-- 不记录用户的其他应用内容。
-- 内置试打窗口必须能独立于全局辅助功能授权工作。
-- 提交前检查文档和测试，不包含本机私有路径、会话内容或内部执行流程。
-
-## 提交
-
-提交信息使用简洁的祈使句，例如 `修正中文上屏计数`。提交前至少运行受影响的测试与 `./build.sh`，确认产物名、Bundle ID、签名校验和实际改动范围一致。
+- 不记录用户在其他应用中的内容。
+- 试打窗口和动效工作台必须独立于全局辅助功能授权工作。
+- 不增加屏幕录制或不必要的输入监控权限。

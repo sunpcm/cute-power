@@ -27,6 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         },
         onReset: { [weak self] in
             self?.resetRhythm(clearArtwork: true, resetFocus: true)
+        },
+        onOpenMotionStudio: { [weak self] in
+            self?.openMotionStudio()
+        }
+    )
+
+    private lazy var motionStudioWindow = MotionStudioWindow(
+        store: MotionThemeStore.shared,
+        onTryTyping: { [weak self] in
+            self?.tryWindow.show()
         }
     )
 
@@ -45,8 +55,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         installGlobalMonitorsIfTrusted()
         refreshMenuBar()
 
+        let opensStudioOnly = ProcessInfo.processInfo.arguments.contains("--studio")
         DispatchQueue.main.async { [weak self] in
-            self?.tryWindow.show()
+            guard let self else { return }
+            if opensStudioOnly {
+                self.motionStudioWindow.show()
+            } else {
+                self.tryWindow.show()
+            }
         }
     }
 
@@ -483,19 +499,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         let caretPoint = entry.view.convert(windowPoint, from: nil)
         guard entry.view.bounds.contains(caretPoint) else { return }
 
+        let settings = MotionThemeStore.shared.settings
         let artworkPoint = HeiziArtworkGeometry.pawPoint(
             above: caretPoint,
             in: entry.view.bounds,
-            gentle: gentle
+            gentle: gentle,
+            settings: settings
         )
 
         let now = ProcessInfo.processInfo.systemUptime
-        entry.view.visualState.addPaw(at: artworkPoint, gentle: gentle, now: now)
+        entry.view.visualState.addPaw(
+            at: artworkPoint,
+            gentle: gentle,
+            now: now,
+            settings: settings
+        )
         if startPeek {
             entry.view.visualState.addPeek(
                 above: artworkPoint,
                 in: entry.view.bounds,
-                now: now
+                now: now,
+                settings: settings
             )
         }
         entry.view.needsDisplay = true
@@ -583,5 +607,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
 
     func openTryWindow() {
         tryWindow.show()
+    }
+
+    func openMotionStudio() {
+        motionStudioWindow.show()
     }
 }
