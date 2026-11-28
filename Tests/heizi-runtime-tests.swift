@@ -10,6 +10,9 @@ enum HeiziRuntimeTests {
         testPeekBoundsAndLifecycle()
         testConfiguredMotionBounds()
         testHeadImageFullAspectAndOrientation()
+        testCompositionDelayPathAndEffects()
+        testHeadCompositionLifecycleAndBounds()
+        testCompositionRetriggerAndMemoryBounds()
         testSecureSubtreeTraversal()
         testIdleOverlayFramePolicy()
         print("heizi-runtime-tests: PASS")
@@ -230,6 +233,341 @@ enum HeiziRuntimeTests {
         require(
             topInside.red > topInside.blue && bottomInside.blue > bottomInside.red,
             "head image top and bottom rows keep their intended y direction"
+        )
+    }
+
+    private static func testCompositionDelayPathAndEffects() {
+        let canvas = CGRect(x: 0, y: 0, width: 360, height: 260)
+        let caret = CGPoint(x: 180, y: 210)
+        var stationarySettings = MotionSettings()
+        var stationary = MotionLayer(part: .paw)
+        stationary.size = 32
+        stationary.duration = 1
+        stationary.delay = 0.5
+        stationary.path = .stationary
+        stationary.effect = .fade
+        stationarySettings.setLayers([stationary], for: .paw)
+
+        var stationaryState = HeiziVisualState()
+        stationaryState.addComposition(
+            for: .paw,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 10,
+            settings: stationarySettings
+        )
+        require(
+            stationaryState.renderedLayers(at: 10.49).isEmpty,
+            "a delayed layer must not render before its start time"
+        )
+        require(
+            stationaryState.isAnimating(at: 10.49),
+            "a waiting delayed layer keeps the composition animating"
+        )
+        guard let stationaryFrame = stationaryState.renderedLayers(at: 11).first else {
+            require(false, "a delayed layer appears at its start time")
+            return
+        }
+        require(
+            abs(stationaryFrame.progress - 0.5) < 0.001,
+            "delay is excluded from a layer's animation progress"
+        )
+        require(
+            stationaryFrame.opacity > 0.95,
+            "fade reaches a stable fully visible phase"
+        )
+
+        var curved = stationary
+        curved.path = MotionPath(
+            start: MotionPoint(x: -40, y: 20),
+            control: MotionPoint(x: 0, y: -30),
+            end: MotionPoint(x: 40, y: 20)
+        )
+        var curvedSettings = MotionSettings()
+        curvedSettings.setLayers([curved], for: .paw)
+        var curvedState = HeiziVisualState()
+        curvedState.addComposition(
+            for: .paw,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 10,
+            settings: curvedSettings
+        )
+        guard let curvedFrame = curvedState.renderedLayers(at: 11).first else {
+            require(false, "a curved paw layer renders")
+            return
+        }
+        let midpointOffset = curved.path.offset(at: 0.5)
+        require(
+            abs(curvedFrame.frame.midX - stationaryFrame.frame.midX - midpointOffset.x) < 0.01,
+            "quadratic path x offset reaches the rendered paw"
+        )
+        require(
+            abs(curvedFrame.frame.midY - stationaryFrame.frame.midY - midpointOffset.y) < 0.01,
+            "quadratic path y offset reaches the rendered paw"
+        )
+
+        var pop = stationary
+        pop.effect = .pop
+        var popSettings = MotionSettings()
+        popSettings.setLayers([pop], for: .paw)
+        var popState = HeiziVisualState()
+        popState.addComposition(
+            for: .paw,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 10,
+            settings: popSettings
+        )
+        guard let popFrame = popState.renderedLayers(at: 10.68).first else {
+            require(false, "pop paw layer renders near its scale peak")
+            return
+        }
+        require(popFrame.scale > 1.1, "pop has a distinct fast enlargement phase")
+
+        let expired = popState.advanceFrame(at: 11.5)
+        require(
+            expired.redraw && !expired.animating,
+            "a delayed composition requests one final clear at its end"
+        )
+
+        var classicSettings = MotionSettings()
+        var classic = MotionLayer(part: .paw)
+        classic.duration = 0.62
+        classic.delay = 0
+        classic.path = .stationary
+        classic.effect = .classic
+        classicSettings.setLayers([classic], for: .paw)
+        var classicState = HeiziVisualState()
+        classicState.addComposition(
+            for: .paw,
+            at: caret,
+            in: canvas,
+            gentle: true,
+            now: 20,
+            settings: classicSettings
+        )
+        guard let gentleFrame = classicState.renderedLayers(at: 20.35).first else {
+            require(false, "gentle classic paw renders through its shortened duration")
+            return
+        }
+        require(
+            abs(gentleFrame.frame.width - 19 * (13.0 / 19.0)) < 0.01,
+            "gentle classic paw keeps the legacy 13 / 19 visual size"
+        )
+        require(
+            classicState.renderedLayers(at: 20.4201).isEmpty,
+            "gentle classic paw keeps the legacy 0.42 / 0.62 duration"
+        )
+
+        let stationaryPoint = HeiziArtworkGeometry.pawPoint(
+            above: caret,
+            in: canvas,
+            gentle: false,
+            size: 19
+        )
+        var legacy = HeiziVisualState()
+        legacy.addPaw(
+            at: stationaryPoint,
+            gentle: false,
+            now: 30
+        )
+        guard let legacyPaw = legacy.paws.first else {
+            require(false, "legacy paw fixture exists")
+            return
+        }
+        var paritySettings = MotionSettings()
+        var parityLayer = MotionLayer(part: .paw)
+        parityLayer.duration = 1
+        parityLayer.delay = 0
+        parityLayer.path = .stationary
+        parityLayer.effect = .classic
+        paritySettings.setLayers([parityLayer], for: .paw)
+        var parity = HeiziVisualState()
+        parity.addComposition(
+            for: .paw,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 30,
+            settings: paritySettings
+        )
+        guard let parityFrame = parity.renderedLayers(at: 30.1).first else {
+            require(false, "classic stationary composition renders")
+            return
+        }
+        require(
+            abs(parityFrame.frame.midX - legacyPaw.center.x) < 0.01
+                && abs(parityFrame.frame.midY - legacyPaw.center.y) < 0.01,
+            "classic stationary paw keeps the 0.2.0 caret-relative geometry"
+        )
+        require(
+            abs(parityFrame.frame.width * parityFrame.scale - legacyPaw.size(at: 30.1)) < 0.01,
+            "classic stationary paw keeps the 0.2.0 entrance size"
+        )
+        require(
+            abs(parityFrame.opacity - legacyPaw.opacity(at: 30.1)) < 0.001,
+            "classic stationary paw keeps the 0.2.0 opacity"
+        )
+
+        var moving = parityLayer
+        moving.size = 19
+        moving.effect = .fade
+        moving.path = MotionPath(
+            start: MotionPoint(x: 0, y: -80),
+            control: MotionPoint(x: 0, y: -20),
+            end: MotionPoint(x: 0, y: 80)
+        )
+        paritySettings.setLayers([moving], for: .paw)
+        var movingState = HeiziVisualState()
+        movingState.addComposition(
+            for: .paw,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 40,
+            settings: paritySettings
+        )
+        guard let movingEarly = movingState.renderedLayers(at: 40.1).first,
+              let movingMiddle = movingState.renderedLayers(at: 40.5).first,
+              let movingLate = movingState.renderedLayers(at: 40.9).first else {
+            require(false, "downward paw path renders through its timeline")
+            return
+        }
+        require(
+            movingEarly.frame.midY < movingMiddle.frame.midY,
+            "custom paw paths retain visible downward movement"
+        )
+        require(
+            abs(movingLate.frame.midY - stationaryPoint.y) < 0.01,
+            "downward artwork is capped at the caret-safe base geometry"
+        )
+    }
+
+    private static func testHeadCompositionLifecycleAndBounds() {
+        let canvas = CGRect(x: 0, y: 0, width: 360, height: 260)
+        let caret = CGPoint(x: 180, y: 220)
+        var classic = MotionLayer(part: .head)
+        classic.size = 96
+        classic.duration = 1
+        classic.delay = 0
+        classic.path = .stationary
+        classic.effect = .classic
+        var pop = MotionLayer(part: .head)
+        pop.size = 80
+        pop.duration = 1
+        pop.delay = 0.25
+        pop.path = .stationary
+        pop.effect = .pop
+        var settings = MotionSettings()
+        settings.setLayers([classic, pop], for: .head)
+
+        var state = HeiziVisualState()
+        state.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 20,
+            settings: settings
+        )
+        let early = state.renderedLayers(at: 20.2)
+        require(early.count == 1, "the second head layer waits for its delay")
+        require(
+            abs(early[0].displayPhase - 0.20) < 0.01,
+            "classic head keeps the original probe trajectory"
+        )
+
+        let both = state.renderedLayers(at: 20.5)
+        require(both.count == 2, "multiple head layers render independently")
+        guard let popFrame = both.first(where: { $0.effect == .pop }) else {
+            require(false, "pop head layer is present")
+            return
+        }
+        require(
+            abs(popFrame.displayPhase - 0.70) < 0.001,
+            "pop uses the complete head phase instead of the old probe trajectory"
+        )
+        require(popFrame.scale > 1, "pop head scale is applied independently")
+
+        var outOfBounds = pop
+        outOfBounds.id = UUID()
+        outOfBounds.delay = 0
+        outOfBounds.path = MotionPath(
+            start: MotionPoint(x: 160, y: -160),
+            control: MotionPoint(x: 160, y: 160),
+            end: MotionPoint(x: -160, y: 160)
+        )
+        settings.setLayers([outOfBounds], for: .head)
+        var bounded = HeiziVisualState()
+        bounded.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 30,
+            settings: settings
+        )
+        guard let boundedFrame = bounded.renderedLayers(at: 30.2).first else {
+            require(false, "bounded head layer renders")
+            return
+        }
+        let scaledBounds = CGRect(
+            x: boundedFrame.frame.midX - boundedFrame.frame.width * boundedFrame.scale / 2,
+            y: boundedFrame.frame.midY - boundedFrame.frame.height * boundedFrame.scale / 2,
+            width: boundedFrame.frame.width * boundedFrame.scale,
+            height: boundedFrame.frame.height * boundedFrame.scale
+        )
+        require(
+            canvas.insetBy(dx: -0.01, dy: -0.01).contains(scaledBounds),
+            "path and pop scale remain inside the screen boundary"
+        )
+        require(
+            boundedFrame.frame.maxY < caret.y,
+            "head artwork remains above the caret and IME candidate area"
+        )
+    }
+
+    private static func testCompositionRetriggerAndMemoryBounds() {
+        let canvas = CGRect(x: 0, y: 0, width: 320, height: 240)
+        let caret = CGPoint(x: 160, y: 190)
+        var settings = MotionSettings()
+        var head = MotionLayer(part: .head)
+        head.duration = 2
+        head.delay = 1
+        settings.setLayers([head], for: .head)
+        require(
+            abs(settings.sceneDuration(for: .head) - 3) < 0.001,
+            "scene duration includes the largest layer delay"
+        )
+
+        var state = HeiziVisualState()
+        for index in 0..<40 {
+            state.addComposition(
+                for: .head,
+                at: caret,
+                in: canvas,
+                gentle: false,
+                now: 100 + Double(index) * 0.01,
+                settings: settings
+            )
+        }
+        require(
+            state.compositions.count == 32,
+            "repeated heads keep independent items with a bounded memory count"
+        )
+        require(
+            state.renderedLayers(at: 101.5).count == 32,
+            "bounded retriggers still expose all independent delayed heads"
+        )
+
+        state.clear()
+        require(
+            state.compositions.isEmpty && !state.hasArtwork,
+            "clear removes every composition"
         )
     }
 

@@ -3,18 +3,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class MotionStudioWindow: NSObject, NSWindowDelegate {
-    private let store: MotionThemeStore
-    private let onTryTyping: () -> Void
     private let model: MotionStudioModel
     private let playback = MotionStudioPlaybackController()
     private var window: NSWindow?
 
     init(store: MotionThemeStore, onTryTyping: @escaping () -> Void) {
-        self.store = store
-        self.onTryTyping = onTryTyping
         self.model = MotionStudioModel(store: store)
         super.init()
+        self.tryTypingAction = onTryTyping
     }
+
+    private var tryTypingAction: () -> Void = {}
 
     func show() {
         let window = makeWindowIfNeeded()
@@ -36,25 +35,25 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "动效工作台"
+        window.title = "cute power 动效工作台"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
-        window.minSize = NSSize(width: 820, height: 560)
-        window.contentMinSize = NSSize(width: 820, height: 560)
+        window.minSize = NSSize(width: 960, height: 640)
+        window.contentMinSize = NSSize(width: 960, height: 640)
         window.isReleasedWhenClosed = false
         window.delegate = self
 
         let root = MotionStudioRootView(
             model: model,
             playback: playback,
-            store: store,
-            onTryTyping: onTryTyping
+            store: model.store,
+            onTryTyping: tryTypingAction
         )
         let hostingView = NSHostingView(rootView: root)
         hostingView.autoresizingMask = [.width, .height]
@@ -68,7 +67,7 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
 
 private struct MotionStudioRootView: View {
     @ObservedObject var model: MotionStudioModel
-    let playback: MotionStudioPlaybackController
+    @ObservedObject var playback: MotionStudioPlaybackController
     @ObservedObject var store: MotionThemeStore
     let onTryTyping: () -> Void
 
@@ -85,15 +84,21 @@ private struct MotionStudioRootView: View {
                 .fill(theme.border)
                 .frame(width: 1)
             sidebar
-                .frame(width: 304)
+                .frame(width: 434)
         }
         .background(theme.paper)
-        .frame(minWidth: 820, minHeight: 560)
+        .frame(minWidth: 960, minHeight: 640)
         .onAppear {
             playback.select(duration: model.selectedDuration)
         }
         .onDisappear {
             playback.stopClock()
+        }
+        .onChange(of: model.selectedPart) { _ in
+            playback.select(duration: model.selectedDuration)
+        }
+        .onChange(of: model.selectedDuration) { duration in
+            playback.retime(duration: duration)
         }
     }
 
@@ -105,18 +110,14 @@ private struct MotionStudioRootView: View {
                         .font(.system(size: 25, weight: .semibold, design: .rounded))
                         .foregroundColor(theme.ink)
                         .accessibilityAddTraits(.isHeader)
-                    Text("动效工作台")
+                    Text("多图层动效工作台")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.secondaryInk)
                 }
                 Spacer()
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.circle")
-                        .accessibilityHidden(true)
-                    Text("自动保存")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .foregroundColor(theme.secondaryInk)
+                Label("自动保存", systemImage: "checkmark.circle")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(theme.secondaryInk)
             }
 
             HStack(spacing: 10) {
@@ -141,9 +142,16 @@ private struct MotionStudioRootView: View {
 
                 Spacer()
 
-                Text(model.zoom == 1 ? "1× 实际尺寸" : "2× 放大查看")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(theme.secondaryInk)
+                HStack(spacing: 7) {
+                    Label(
+                        "\(model.layers.count) 层",
+                        systemImage: model.selectedPart.studioSymbol
+                    )
+                    Text("·")
+                    Text(String(format: "%.2f s", model.selectedDuration))
+                }
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundColor(theme.secondaryInk)
             }
 
             MotionStudioCanvasRepresentable(
@@ -165,12 +173,13 @@ private struct MotionStudioRootView: View {
                 x: 0,
                 y: 8
             )
-            .frame(minHeight: 240)
+            .frame(minHeight: 250)
 
             PlaybackBar(
                 playback: playback,
                 part: model.selectedPart,
                 duration: model.selectedDuration,
+                layerCount: model.layers.count,
                 onToggle: {
                     playback.toggle(duration: model.selectedDuration)
                 },
@@ -181,40 +190,32 @@ private struct MotionStudioRootView: View {
         .padding(.trailing, 20)
         .padding(.top, 29)
         .padding(.bottom, 18)
-        .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var sidebar: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    parameterCard
-                    themeCard
+                    partCard
+                    layerListCard
 
-                    Text("美术素材")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(theme.ink)
-                        .accessibilityAddTraits(.isHeader)
-
-                    ForEach(MotionPart.allCases, id: \.self) { part in
-                        ArtworkCard(
-                            part: part,
+                    if let layer = model.selectedLayer,
+                       let index = model.selectedLayerIndex {
+                        LayerEditorCard(
+                            layer: layer,
+                            number: index + 1,
+                            part: model.selectedPart,
+                            model: model,
                             store: store,
                             revision: model.assetRevision,
-                            theme: theme,
-                            isSelected: model.selectedPart == part,
-                            onPreview: {
-                                model.selectedPart = part
-                                playback.replay(duration: duration(for: part))
-                            },
-                            onReplace: { url in
-                                model.replaceImage(for: part, with: url)
-                            },
-                            onRestore: {
-                                model.restoreImage(for: part)
-                            }
+                            playback: playback,
+                            theme: theme
                         )
+                        .id(layer.id)
                     }
+
+                    themeCard
 
                     if let feedback = model.feedback {
                         feedbackCard(feedback)
@@ -222,77 +223,138 @@ private struct MotionStudioRootView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 28)
-                .padding(.bottom, 14)
+                .padding(.bottom, 16)
             }
 
             Rectangle()
                 .fill(theme.border)
                 .frame(height: 1)
 
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.selectedPart.studioTitle)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(theme.ink)
-                    Text("更改会写入本机主题")
-                        .font(.system(size: 9))
-                        .foregroundColor(theme.secondaryInk)
-                }
-                Spacer()
-                Button(action: openTryTyping) {
-                    Label("进入试打", systemImage: "keyboard")
-                }
-                .buttonStyle(
-                    StudioButtonStyle(
-                        fill: theme.amber,
-                        foreground: theme.ink,
-                        border: theme.amber,
-                        prominent: true
-                    )
-                )
-                .keyboardShortcut(.return, modifiers: [.command])
-                .accessibilityHint("保存当前设置并打开输入区域。")
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            actionBar
         }
         .background(theme.sidebar)
     }
 
-    private var parameterCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Picker("当前效果", selection: partSelection) {
+    private var partCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("动效分组")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.ink)
+                Spacer()
+                Text("每组最多 \(MotionSettings.maximumLayers) 层")
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundColor(theme.secondaryInk)
+            }
+
+            Picker("当前分组", selection: partSelection) {
                 ForEach(MotionPart.allCases, id: \.self) { part in
-                    Text(part.studioTitle).tag(part)
+                    Label(part.studioTitle, systemImage: part.studioSymbol)
+                        .tag(part)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .accessibilityLabel("选择要调整的动效")
+            .accessibilityLabel("选择要编辑的动效分组")
 
             Text(model.selectedPart.studioDescription)
                 .font(.system(size: 10))
                 .foregroundColor(theme.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
 
-            MetricRow(
-                title: model.selectedPart == .paw ? "爪印尺寸" : "探头宽度",
-                valueText: String(format: "%.0f pt", model.sizeValue),
-                rangeText: model.selectedPart == .paw ? "8–64 pt" : "40–160 pt",
-                value: sizeBinding,
-                range: model.sizeRange,
-                theme: theme
-            )
-
-            MetricRow(
-                title: model.selectedPart == .paw ? "爪印时长" : "探头时长",
-                valueText: String(format: "%.2f s", model.durationValue),
-                rangeText: model.selectedPart == .paw ? "0.2–2.0 s" : "0.6–5.0 s",
-                value: durationBinding,
-                range: model.durationRange,
-                theme: theme
-            )
+            HStack(spacing: 10) {
+                sceneMetric(
+                    title: "图层",
+                    value: "\(model.layers.count) / \(MotionSettings.maximumLayers)"
+                )
+                sceneMetric(
+                    title: "整组时长",
+                    value: String(format: "%.2f s", model.selectedDuration)
+                )
+            }
         }
         .padding(12)
+        .background(theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(theme.border, lineWidth: 1)
+        )
+    }
+
+    private func sceneMetric(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 8, weight: .medium))
+                .foregroundColor(theme.secondaryInk)
+            Text(value)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(theme.ink)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(theme.raised)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    private var layerListCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("图层 · \(model.selectedPart.studioTitle)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.ink)
+                Spacer()
+
+                Button {
+                    playback.pause()
+                    if model.addLayer() {
+                        playback.select(duration: model.selectedDuration)
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(IconButtonStyle(theme: theme, emphasized: true))
+                .disabled(!model.canAddLayer)
+                .help("添加独立图层")
+                .accessibilityLabel("添加图层")
+
+                Button {
+                    playback.pause()
+                    if model.deleteSelectedLayer() {
+                        playback.select(duration: model.selectedDuration)
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(IconButtonStyle(theme: theme, emphasized: false))
+                .disabled(!model.canDeleteLayer)
+                .help("删除当前图层，每组至少保留一层")
+                .accessibilityLabel("删除当前图层")
+            }
+
+            VStack(spacing: 5) {
+                ForEach(Array(model.layers.enumerated()), id: \.element.id) { index, layer in
+                    LayerRow(
+                        layer: layer,
+                        number: index + 1,
+                        part: model.selectedPart,
+                        image: model.image(for: layer.id),
+                        imageName: model.imageName(for: layer.id),
+                        isSelected: model.selectedLayer?.id == layer.id,
+                        theme: theme,
+                        onSelect: {
+                            model.select(layerID: layer.id)
+                        }
+                    )
+                }
+            }
+
+            Text("选择图层后，在下方分别调整图片、动效与二次 Bézier 路径。")
+                .font(.system(size: 9))
+                .foregroundColor(theme.secondaryInk)
+        }
+        .padding(11)
         .background(theme.card)
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
@@ -312,6 +374,10 @@ private struct MotionStudioRootView: View {
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
                     .foregroundColor(theme.secondaryInk)
             }
+
+            Text("图层顺序、路径、动效和每层独立图片会随主题一起分享。")
+                .font(.system(size: 9))
+                .foregroundColor(theme.secondaryInk)
 
             HStack(spacing: 7) {
                 Button {
@@ -350,6 +416,35 @@ private struct MotionStudioRootView: View {
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .stroke(theme.border, lineWidth: 1)
         )
+    }
+
+    private var actionBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.selectedPart.studioTitle)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(theme.ink)
+                Text("更改会写入本机主题")
+                    .font(.system(size: 9))
+                    .foregroundColor(theme.secondaryInk)
+            }
+            Spacer()
+            Button(action: openTryTyping) {
+                Label("进入试打", systemImage: "keyboard")
+            }
+            .buttonStyle(
+                StudioButtonStyle(
+                    fill: theme.amber,
+                    foreground: theme.ink,
+                    border: theme.amber,
+                    prominent: true
+                )
+            )
+            .keyboardShortcut(.return, modifiers: [.command])
+            .accessibilityHint("保存当前设置并打开输入区域。")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private func feedbackCard(_ feedback: MotionStudioFeedback) -> some View {
@@ -397,42 +492,12 @@ private struct MotionStudioRootView: View {
         Binding(
             get: { model.selectedPart },
             set: { part in
-                model.selectedPart = part
-                playback.select(duration: duration(for: part))
-            }
-        )
-    }
-
-    private var sizeBinding: Binding<Double> {
-        Binding(
-            get: { model.sizeValue },
-            set: { value in
                 playback.pause()
-                if model.selectedPart == .paw {
-                    model.setPawSize(value)
-                } else {
-                    model.setHeadSize(value)
+                if model.select(part: part) {
+                    playback.select(duration: model.selectedDuration)
                 }
             }
         )
-    }
-
-    private var durationBinding: Binding<Double> {
-        Binding(
-            get: { model.durationValue },
-            set: { value in
-                playback.pause()
-                if model.selectedPart == .paw {
-                    model.setPawDuration(value)
-                } else {
-                    model.setHeadDuration(value)
-                }
-            }
-        )
-    }
-
-    private func duration(for part: MotionPart) -> Double {
-        part == .paw ? model.settings.pawDuration : model.settings.headDuration
     }
 
     private func openTryTyping() {
@@ -442,9 +507,10 @@ private struct MotionStudioRootView: View {
     }
 
     private func importTheme() {
+        playback.pause()
         let panel = NSOpenPanel()
         panel.title = "导入 cute power 主题"
-        panel.message = "导入会替换当前尺寸、时长和自定义图片。"
+        panel.message = "导入会替换分组、图层、路径和全部独立图片。"
         panel.prompt = "导入"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -454,6 +520,7 @@ private struct MotionStudioRootView: View {
         present(panel) { response in
             guard response == .OK, let url = panel.url else { return }
             model.importTheme(from: url)
+            playback.select(duration: model.selectedDuration)
         }
     }
 
@@ -463,7 +530,7 @@ private struct MotionStudioRootView: View {
 
         let panel = NSSavePanel()
         panel.title = "导出 cute power 主题"
-        panel.message = "自定义图片会随主题一起导出。"
+        panel.message = "全部图层的自定义图片会随主题一起导出。"
         panel.prompt = "导出"
         panel.nameFieldStringValue = "cute-power.cutepower"
         panel.canCreateDirectories = true
@@ -498,10 +565,391 @@ private struct MotionStudioRootView: View {
     }
 }
 
+private struct LayerRow: View {
+    let layer: MotionLayer
+    let number: Int
+    let part: MotionPart
+    let image: CGImage?
+    let imageName: String?
+    let isSelected: Bool
+    let theme: MotionStudioTheme
+    let onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(theme.raised)
+                    MotionStudioThumbnail(part: part, image: image)
+                }
+                .frame(width: 31, height: 31)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(theme.border, lineWidth: 0.7)
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(String(format: "%02d", number))
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(isSelected ? theme.amber : theme.secondaryInk)
+                        Text(layer.effect.studioTitle)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.ink)
+                        if image != nil {
+                            Text("自定义")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(theme.amber)
+                        }
+                    }
+                    Text(
+                        imageName
+                            ?? String(
+                                format: "%.0f pt · %.2f s · 延迟 %.2f s",
+                                layer.size,
+                                layer.duration,
+                                layer.delay
+                            )
+                    )
+                    .font(.system(size: 8, weight: .medium, design: .monospaced))
+                    .foregroundColor(theme.secondaryInk)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 3)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(isSelected ? theme.amber : theme.secondaryInk.opacity(0.55))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(isSelected ? theme.amber.opacity(0.11) : theme.raised.opacity(0.50))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        isSelected ? theme.amber.opacity(0.58) : theme.border.opacity(0.70),
+                        lineWidth: isSelected ? 1.2 : 0.7
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            "第 \(number) 层，\(layer.effect.studioTitle)，\(image == nil ? "内置图片" : "自定义图片")"
+        )
+    }
+}
+
+private enum LayerEditorSection: String, CaseIterable {
+    case motion
+    case path
+
+    var title: String {
+        switch self {
+        case .motion: return "素材与动效"
+        case .path: return "运动路径"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .motion: return "slider.horizontal.3"
+        case .path: return "scribble"
+        }
+    }
+}
+
+private struct LayerEditorCard: View {
+    let layer: MotionLayer
+    let number: Int
+    let part: MotionPart
+    @ObservedObject var model: MotionStudioModel
+    @ObservedObject var store: MotionThemeStore
+    let revision: Int
+    @ObservedObject var playback: MotionStudioPlaybackController
+    let theme: MotionStudioTheme
+
+    @State private var isDropTarget = false
+    @State private var activeSection: LayerEditorSection = .path
+
+    private var image: CGImage? {
+        _ = revision
+        return model.image(for: layer.id)
+    }
+
+    private var imageName: String? {
+        _ = revision
+        return model.imageName(for: layer.id)
+    }
+
+    private var sizeRange: ClosedRange<Double> {
+        part == .paw ? MotionSettings.pawSizeRange : MotionSettings.headSizeRange
+    }
+
+    private var durationRange: ClosedRange<Double> {
+        part == .paw
+            ? MotionSettings.pawDurationRange
+            : MotionSettings.headDurationRange
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Text("当前层 · 第 \(number) 层")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.ink)
+                Text(layer.effect.studioTitle)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(theme.amber)
+                Spacer()
+                Text(String(format: "延迟 %.2f s", layer.delay))
+                    .font(.system(size: 8, weight: .medium, design: .monospaced))
+                    .foregroundColor(theme.secondaryInk)
+            }
+
+            Picker("当前层编辑", selection: $activeSection) {
+                ForEach(LayerEditorSection.allCases, id: \.self) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .tag(section)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("当前层编辑区域")
+
+            if activeSection == .motion {
+                motionEditor
+            } else {
+                MotionStudioPathEditor(
+                    path: pathBinding,
+                    theme: theme,
+                    onEditingChanged: { editing in
+                        if editing {
+                            playback.pause()
+                        }
+                    }
+                )
+            }
+
+            HStack {
+                Text("整组结束于最晚图层的延迟 + 时长")
+                    .font(.system(size: 8))
+                    .foregroundColor(theme.secondaryInk)
+                Spacer()
+                Text(String(format: "%.2f s", model.selectedDuration))
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundColor(theme.amber)
+            }
+        }
+        .padding(11)
+        .background(theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(
+                    isDropTarget ? theme.amber : theme.border,
+                    lineWidth: isDropTarget ? 2 : 1
+                )
+            )
+        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTarget, perform: handleDrop)
+    }
+
+    private var motionEditor: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(theme.raised)
+                    MotionStudioThumbnail(part: part, image: image)
+                }
+                .frame(width: 50, height: 50)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(
+                            isDropTarget ? theme.amber : theme.border,
+                            style: StrokeStyle(
+                                lineWidth: isDropTarget ? 2 : 1,
+                                dash: isDropTarget ? [4, 3] : []
+                            )
+                        )
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(imageName ?? "内置\(part.studioTitle)美术")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(theme.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(isDropTarget ? "松开即可替换当前层" : "支持直接拖入 PNG / JPEG")
+                        .font(.system(size: 8, weight: .medium))
+                        .foregroundColor(isDropTarget ? theme.amber : theme.secondaryInk)
+                }
+                Spacer(minLength: 2)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    chooseReplacementImage(for: layer.id)
+                } label: {
+                    Label("替换当前层", systemImage: "photo")
+                }
+                .buttonStyle(CompactButtonStyle(theme: theme, emphasized: true))
+
+                Button {
+                    model.restoreImage(for: layer.id)
+                } label: {
+                    Label("恢复", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(CompactButtonStyle(theme: theme))
+                .disabled(image == nil)
+            }
+
+            Divider()
+                .background(theme.border)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("动效")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(theme.ink)
+                Picker(
+                    "动效",
+                    selection: effectBinding
+                ) {
+                    ForEach(MotionEffect.allCases, id: \.self) { effect in
+                        Label(effect.studioTitle, systemImage: effect.studioSymbol)
+                            .tag(effect)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("第 \(number) 层动效")
+
+                Text(layer.effect.studioDescription)
+                    .font(.system(size: 9))
+                    .foregroundColor(theme.secondaryInk)
+            }
+
+            LayerMetricRow(
+                title: part == .paw ? "爪印尺寸" : "探头宽度",
+                valueText: String(format: "%.0f pt", layer.size),
+                rangeText: part == .paw ? "8–64 pt" : "40–160 pt",
+                value: metricBinding(\.size),
+                range: sizeRange,
+                theme: theme
+            )
+
+            LayerMetricRow(
+                title: "单层时长",
+                valueText: String(format: "%.2f s", layer.duration),
+                rangeText: part == .paw ? "0.2–2.0 s" : "0.6–5.0 s",
+                value: metricBinding(\.duration),
+                range: durationRange,
+                theme: theme
+            )
+
+            LayerMetricRow(
+                title: "延迟出现",
+                valueText: String(format: "%.2f s", layer.delay),
+                rangeText: "0.0–2.0 s",
+                value: metricBinding(\.delay),
+                range: MotionLayer.delayRange,
+                theme: theme
+            )
+        }
+    }
+
+    private var effectBinding: Binding<MotionEffect> {
+        Binding(
+            get: {
+                model.layers.first(where: { $0.id == layer.id })?.effect
+                    ?? layer.effect
+            },
+            set: { value in
+                playback.pause()
+                model.updateLayer(id: layer.id) { $0.effect = value }
+            }
+        )
+    }
+
+    private func metricBinding(
+        _ keyPath: WritableKeyPath<MotionLayer, Double>
+    ) -> Binding<Double> {
+        Binding(
+            get: {
+                model.layers.first(where: { $0.id == layer.id })?[keyPath: keyPath]
+                    ?? layer[keyPath: keyPath]
+            },
+            set: { value in
+                playback.pause()
+                model.updateLayer(id: layer.id) { $0[keyPath: keyPath] = value }
+            }
+        )
+    }
+
+    private var pathBinding: Binding<MotionPath> {
+        Binding(
+            get: {
+                model.layers.first(where: { $0.id == layer.id })?.path
+                    ?? layer.path
+            },
+            set: { value in
+                model.updateLayer(id: layer.id) { $0.path = value }
+            }
+        )
+    }
+
+    private func chooseReplacementImage(for layerID: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "替换第 \(number) 层图片"
+        panel.message = "只支持静态 PNG 或 JPEG，透明 PNG 会保留透明、方向和比例。"
+        panel.prompt = "替换"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg]
+
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            model.replaceImage(for: layerID, with: url)
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        let targetLayerID = layer.id
+        provider.loadItem(
+            forTypeIdentifier: UTType.fileURL.identifier,
+            options: nil
+        ) { item, _ in
+            let url: URL?
+            if let itemURL = item as? URL {
+                url = itemURL
+            } else if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else {
+                url = nil
+            }
+            guard let url else { return }
+            DispatchQueue.main.async {
+                model.replaceImage(for: targetLayerID, with: url)
+            }
+        }
+        return true
+    }
+}
+
 private struct PlaybackBar: View {
     @ObservedObject var playback: MotionStudioPlaybackController
     let part: MotionPart
     let duration: Double
+    let layerCount: Int
     let onToggle: () -> Void
     let theme: MotionStudioTheme
 
@@ -510,7 +958,7 @@ private struct PlaybackBar: View {
             HStack(spacing: 10) {
                 Button(action: onToggle) {
                     Label(
-                        playback.isPlaying ? "暂停" : "播放",
+                        playback.isPlaying ? "暂停" : "整组播放",
                         systemImage: playback.isPlaying ? "pause.fill" : "play.fill"
                     )
                 }
@@ -526,11 +974,11 @@ private struct PlaybackBar: View {
 
                 Text(
                     playback.isPlaying
-                        ? "正在播放 · \(part.studioTitle)"
-                        : "暂停看帧 · \(part.studioTitle)"
+                        ? "正在播放 · \(part.studioTitle) \(layerCount) 层"
+                        : "拖动时间轴逐帧检查"
                 )
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(theme.secondaryInk)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(theme.secondaryInk)
 
                 Spacer()
 
@@ -543,13 +991,6 @@ private struct PlaybackBar: View {
                 )
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundColor(theme.secondaryInk)
-                .accessibilityLabel(
-                    String(
-                        format: "当前 %.2f 秒，全长 %.2f 秒",
-                        playback.progress * duration,
-                        duration
-                    )
-                )
             }
 
             Slider(
@@ -560,9 +1001,9 @@ private struct PlaybackBar: View {
                 in: 0...1
             )
             .accentColor(theme.amber)
-            .accessibilityLabel("\(part.studioTitle)动画进度")
+            .accessibilityLabel("\(part.studioTitle)整组动画进度")
             .accessibilityValue(String(format: "%.0f%%", playback.progress * 100))
-            .accessibilityHint("拖动后暂停计时，便于逐帧检查。")
+            .accessibilityHint("按整组最大延迟加时长拖动并暂停。")
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 10)
@@ -575,151 +1016,7 @@ private struct PlaybackBar: View {
     }
 }
 
-private struct ArtworkCard: View {
-    let part: MotionPart
-    @ObservedObject var store: MotionThemeStore
-    let revision: Int
-    let theme: MotionStudioTheme
-    let isSelected: Bool
-    let onPreview: () -> Void
-    let onReplace: (URL) -> Void
-    let onRestore: () -> Void
-
-    @State private var isDropTarget = false
-
-    private var image: CGImage? {
-        _ = revision
-        return store.image(for: part)
-    }
-
-    private var imageName: String? {
-        _ = revision
-        return store.imageName(for: part)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(theme.raised)
-                    MotionStudioThumbnail(part: part, image: image)
-                }
-                .frame(width: 46, height: 46)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(theme.border, lineWidth: 1)
-                )
-                .accessibilityLabel(
-                    "\(part.studioTitle)缩略图，\(image == nil ? "内置" : "自定义")"
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(part.studioTitle)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(theme.ink)
-                        Text(image == nil ? "内置" : "自定义")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(image == nil ? theme.secondaryInk : theme.amber)
-                    }
-                    Text(image == nil ? part.studioDescription : (imageName ?? "自定义图片"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(theme.secondaryInk)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer(minLength: 2)
-            }
-
-            HStack(spacing: 6) {
-                Button(action: onPreview) {
-                    Label("预览", systemImage: "play.fill")
-                }
-                .buttonStyle(CompactButtonStyle(theme: theme, emphasized: true))
-                .accessibilityLabel("预览\(part.studioTitle)")
-
-                Button(action: chooseReplacementImage) {
-                    Label("替换", systemImage: "photo")
-                }
-                .buttonStyle(CompactButtonStyle(theme: theme))
-                .accessibilityLabel("替换\(part.studioTitle)图片")
-
-                Button(action: onRestore) {
-                    Label("恢复", systemImage: "arrow.uturn.backward")
-                }
-                .buttonStyle(CompactButtonStyle(theme: theme))
-                .disabled(image == nil)
-                .accessibilityLabel("恢复\(part.studioTitle)默认图片")
-            }
-
-            Text(isDropTarget ? "松开即可替换" : "也可拖入 PNG / JPEG")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(isDropTarget ? theme.amber : theme.secondaryInk)
-        }
-        .padding(10)
-        .background(isSelected ? theme.amber.opacity(0.10) : theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(
-                    isDropTarget
-                        ? theme.amber
-                        : (isSelected ? theme.amber.opacity(0.45) : theme.border),
-                    style: StrokeStyle(
-                        lineWidth: isDropTarget ? 2 : 1,
-                        dash: isDropTarget ? [5, 4] : []
-                    )
-                )
-        )
-        .onDrop(of: [UTType.fileURL], isTargeted: $isDropTarget, perform: handleDrop)
-    }
-
-    private func chooseReplacementImage() {
-        let panel = NSOpenPanel()
-        panel.title = "替换\(part.studioTitle)图片"
-        panel.message = "只支持静态 PNG 或 JPEG，透明 PNG 会保留透明、方向和比例。"
-        panel.prompt = "替换"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.png, .jpeg]
-
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else { return }
-            onReplace(url)
-        }
-        if let window = NSApp.keyWindow {
-            panel.beginSheetModal(for: window, completionHandler: completion)
-        } else {
-            panel.begin(completionHandler: completion)
-        }
-    }
-
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
-        provider.loadItem(
-            forTypeIdentifier: UTType.fileURL.identifier,
-            options: nil
-        ) { item, _ in
-            let url: URL?
-            if let itemURL = item as? URL {
-                url = itemURL
-            } else if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else {
-                url = nil
-            }
-            guard let url else { return }
-            DispatchQueue.main.async {
-                onReplace(url)
-            }
-        }
-        return true
-    }
-}
-
-private struct MetricRow: View {
+private struct LayerMetricRow: View {
     let title: String
     let valueText: String
     let rangeText: String
@@ -728,7 +1025,7 @@ private struct MetricRow: View {
     let theme: MotionStudioTheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
                     .font(.system(size: 10, weight: .medium))
@@ -780,11 +1077,11 @@ private struct CompactButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 11, weight: .medium))
+            .font(.system(size: 10, weight: .medium))
             .foregroundColor(isEnabled ? theme.ink : theme.secondaryInk.opacity(0.48))
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .frame(minHeight: 26)
+            .frame(minHeight: 25)
             .background(
                 (emphasized ? theme.amber.opacity(0.22) : theme.raised)
                     .opacity(configuration.isPressed ? 0.70 : 1)
@@ -799,5 +1096,31 @@ private struct CompactButtonStyle: ButtonStyle {
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .opacity(isEnabled ? 1 : 0.48)
+    }
+}
+
+private struct IconButtonStyle: ButtonStyle {
+    let theme: MotionStudioTheme
+    let emphasized: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 10, weight: .bold))
+            .foregroundColor(isEnabled ? theme.ink : theme.secondaryInk.opacity(0.42))
+            .frame(width: 25, height: 25)
+            .background(
+                (emphasized ? theme.amber.opacity(0.22) : theme.raised)
+                    .opacity(configuration.isPressed ? 0.66 : 1)
+            )
+            .clipShape(Circle())
+            .overlay(
+                Circle().stroke(
+                    emphasized ? theme.amber.opacity(0.50) : theme.border,
+                    lineWidth: 0.8
+                )
+            )
+            .opacity(isEnabled ? 1 : 0.42)
     }
 }

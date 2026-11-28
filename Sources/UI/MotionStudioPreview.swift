@@ -76,12 +76,14 @@ final class MotionStudioModel: ObservableObject {
     let store: MotionThemeStore
 
     @Published private(set) var settings: MotionSettings
-    @Published var selectedPart: MotionPart = .paw
+    @Published private(set) var selectedPart: MotionPart = .paw
+    @Published private(set) var selectedLayerID: UUID?
     @Published var canvasBackground: MotionStudioCanvasBackground = .paper
     @Published var zoom = 1.0
     @Published private(set) var feedback: MotionStudioFeedback?
     @Published private(set) var assetRevision = 0
 
+    private var selectedLayerIDs: [MotionPart: UUID] = [:]
     private var pendingSettings: MotionSettings?
     private var pendingSave: DispatchWorkItem?
     private var cancellables: Set<AnyCancellable> = []
@@ -89,12 +91,16 @@ final class MotionStudioModel: ObservableObject {
     init(store: MotionThemeStore) {
         self.store = store
         self.settings = store.settings
+        synchronizeSelection()
 
         store.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
-                guard let self, self.pendingSettings == nil else { return }
+                guard let self else { return }
+                self.assetRevision += 1
+                guard self.pendingSettings == nil else { return }
                 self.settings = self.store.settings
+                self.synchronizeSelection()
             }
             .store(in: &cancellables)
     }
@@ -103,20 +109,28 @@ final class MotionStudioModel: ObservableObject {
         pendingSave?.cancel()
     }
 
+    var layers: [MotionLayer] {
+        settings.layers(for: selectedPart)
+    }
+
+    var selectedLayer: MotionLayer? {
+        guard let selectedLayerID else { return layers.first }
+        return layers.first { $0.id == selectedLayerID } ?? layers.first
+    }
+
+    var selectedLayerIndex: Int? {
+        guard let id = selectedLayer?.id else { return nil }
+        return layers.firstIndex { $0.id == id }
+    }
+
     var selectedDuration: Double {
-        selectedPart == .paw ? settings.pawDuration : settings.headDuration
-    }
-
-    var sizeValue: Double {
-        selectedPart == .paw ? settings.pawSize : settings.headSize
-    }
-
-    var durationValue: Double {
-        selectedPart == .paw ? settings.pawDuration : settings.headDuration
+        settings.sceneDuration(for: selectedPart)
     }
 
     var sizeRange: ClosedRange<Double> {
-        selectedPart == .paw ? MotionSettings.pawSizeRange : MotionSettings.headSizeRange
+        selectedPart == .paw
+            ? MotionSettings.pawSizeRange
+            : MotionSettings.headSizeRange
     }
 
     var durationRange: ClosedRange<Double> {
@@ -125,27 +139,84 @@ final class MotionStudioModel: ObservableObject {
             : MotionSettings.headDurationRange
     }
 
-    func setPawSize(_ value: Double) {
-        var next = settings
-        next.pawSize = clamp(value, to: MotionSettings.pawSizeRange)
-        apply(next)
+    var canAddLayer: Bool {
+        layers.count < MotionSettings.maximumLayers
     }
 
-    func setHeadSize(_ value: Double) {
-        var next = settings
-        next.headSize = clamp(value, to: MotionSettings.headSizeRange)
-        apply(next)
+    var canDeleteLayer: Bool {
+        layers.count > 1 && selectedLayer != nil
     }
 
-    func setPawDuration(_ value: Double) {
-        var next = settings
-        next.pawDuration = clamp(value, to: MotionSettings.pawDurationRange)
-        apply(next)
+    @discardableResult
+    func select(part: MotionPart) -> Bool {
+        if part == selectedPart {
+            return true
+        }
+        guard commitPendingSettings() else { return false }
+        selectedPart = part
+        synchronizeSelection()
+        return true
     }
 
-    func setHeadDuration(_ value: Double) {
+    func select(layerID: UUID) {
+        guard layers.contains(where: { $0.id == layerID }) else { return }
+        selectedLayerIDs[selectedPart] = layerID
+        selectedLayerID = layerID
+    }
+
+    @discardableResult
+    func addLayer() -> Bool {
+        guard canAddLayer, commitPendingSettings() else { return false }
+        var group = layers
+        var layer = MotionLayer(part: selectedPart)
+        let sequence = group.count
+        let horizontalInset = sequence.isMultiple(of: 2) ? -8.0 : 8.0
+        let upwardInset = 16.0 + Double(sequence) * 6.0
+        layer.path = shifted(
+            layer.path,
+            by: MotionPoint(
+                x: horizontalInset,
+                y: -min(upwardInset, 58)
+            )
+        )
+        group.append(layer)
         var next = settings
-        next.headDuration = clamp(value, to: MotionSettings.headDurationRange)
+        next.setLayers(group, for: selectedPart)
+        selectedLayerIDs[selectedPart] = layer.id
+        selectedLayerID = layer.id
+        apply(next)
+        return true
+    }
+
+    @discardableResult
+    func deleteSelectedLayer() -> Bool {
+        guard canDeleteLayer, commitPendingSettings() else { return false }
+        var group = layers
+        guard let index = group.firstIndex(where: { $0.id == selectedLayer?.id }) else {
+            synchronizeSelection()
+            return false
+        }
+        group.remove(at: index)
+        var next = settings
+        next.setLayers(group, for: selectedPart)
+        let replacementIndex = min(index, group.count - 1)
+        let replacementID = group[replacementIndex].id
+        selectedLayerIDs[selectedPart] = replacementID
+        selectedLayerID = replacementID
+        apply(next)
+        return true
+    }
+
+    func updateLayer(id: UUID, _ change: (inout MotionLayer) -> Void) {
+        var group = layers
+        guard let index = group.firstIndex(where: { $0.id == id }) else {
+            synchronizeSelection()
+            return
+        }
+        change(&group[index])
+        clamp(&group[index])
+        var next = settings
+        next.setLayers(group, for: selectedPart)
         apply(next)
     }
 
@@ -160,15 +231,17 @@ final class MotionStudioModel: ObservableObject {
         do {
             try store.update(pendingSettings)
             settings = store.settings
+            synchronizeSelection()
             if showSuccess {
                 feedback = MotionStudioFeedback(
                     kind: .success,
-                    message: "尺寸与时长已保存。"
+                    message: "图层与运动参数已保存。"
                 )
             }
             return true
         } catch {
             settings = store.settings
+            synchronizeSelection()
             feedback = MotionStudioFeedback(
                 kind: .error,
                 message: "保存失败，已恢复上次可用设置。\n\(error.localizedDescription)"
@@ -181,42 +254,44 @@ final class MotionStudioModel: ObservableObject {
         feedback = nil
     }
 
-    func replaceImage(for part: MotionPart, with url: URL) {
+    func replaceImage(for layerID: UUID, with url: URL) {
         guard commitPendingSettings() else { return }
+        let layerLabel = layerTitle(for: layerID)
         do {
-            try store.replaceImage(for: part, with: url)
+            try store.replaceImage(for: layerID, with: url)
             assetRevision += 1
             feedback = MotionStudioFeedback(
                 kind: .success,
-                message: "\(part.studioTitle)图片已替换并自动保存。"
+                message: "\(layerLabel)的图片已替换并自动保存。"
             )
         } catch {
             feedback = MotionStudioFeedback(
                 kind: .error,
-                message: "无法替换\(part.studioTitle)图片。请选择静态 PNG 或 JPEG。\n\(error.localizedDescription)"
+                message: "无法替换\(layerLabel)图片。请选择静态 PNG 或 JPEG。\n\(error.localizedDescription)"
             )
         }
     }
 
-    func restoreImage(for part: MotionPart) {
+    func restoreImage(for layerID: UUID) {
         guard commitPendingSettings() else { return }
+        let layerLabel = layerTitle(for: layerID)
         do {
-            try store.restoreImage(for: part)
+            try store.restoreImage(for: layerID)
             assetRevision += 1
             feedback = MotionStudioFeedback(
                 kind: .info,
-                message: "\(part.studioTitle)已恢复为内置美术。"
+                message: "\(layerLabel)已恢复为内置美术。"
             )
         } catch {
             feedback = MotionStudioFeedback(
                 kind: .error,
-                message: "无法恢复\(part.studioTitle)。\n\(error.localizedDescription)"
+                message: "无法恢复\(layerLabel)。\n\(error.localizedDescription)"
             )
         }
     }
 
     func exportTheme(to url: URL) {
-        guard commitPendingSettings(showSuccess: false) else { return }
+        guard commitPendingSettings() else { return }
         do {
             try store.exportTheme(to: url)
             feedback = MotionStudioFeedback(
@@ -236,6 +311,7 @@ final class MotionStudioModel: ObservableObject {
         do {
             try store.importTheme(from: url)
             settings = store.settings
+            synchronizeSelection()
             assetRevision += 1
             feedback = MotionStudioFeedback(
                 kind: .success,
@@ -243,11 +319,20 @@ final class MotionStudioModel: ObservableObject {
             )
         } catch {
             settings = store.settings
+            synchronizeSelection()
             feedback = MotionStudioFeedback(
                 kind: .error,
                 message: "导入失败，当前主题保持不变。\n\(error.localizedDescription)"
             )
         }
+    }
+
+    func image(for layerID: UUID) -> CGImage? {
+        store.image(for: layerID)
+    }
+
+    func imageName(for layerID: UUID) -> String? {
+        store.imageName(for: layerID)
     }
 
     private func apply(_ next: MotionSettings) {
@@ -259,11 +344,77 @@ final class MotionStudioModel: ObservableObject {
             self?.commitPendingSettings()
         }
         pendingSave = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
     }
 
-    private func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
-        min(max(value, range.lowerBound), range.upperBound)
+    private func synchronizeSelection() {
+        for part in MotionPart.allCases {
+            let group = settings.layers(for: part)
+            if let selected = selectedLayerIDs[part],
+               group.contains(where: { $0.id == selected }) {
+                continue
+            }
+            if let selected = group.first?.id {
+                selectedLayerIDs[part] = selected
+            } else {
+                selectedLayerIDs.removeValue(forKey: part)
+            }
+        }
+        selectedLayerID = selectedLayerIDs[selectedPart]
+    }
+
+    private func layerTitle(for id: UUID) -> String {
+        for part in MotionPart.allCases {
+            if let index = settings.layers(for: part).firstIndex(where: { $0.id == id }) {
+                return "\(part.studioTitle)第 \(index + 1) 层"
+            }
+        }
+        return "该图层"
+    }
+
+    private func clamp(_ layer: inout MotionLayer) {
+        let sizeRange = selectedPart == .paw
+            ? MotionSettings.pawSizeRange
+            : MotionSettings.headSizeRange
+        let durationRange = selectedPart == .paw
+            ? MotionSettings.pawDurationRange
+            : MotionSettings.headDurationRange
+        layer.size = clamped(layer.size, to: sizeRange)
+        layer.duration = clamped(layer.duration, to: durationRange)
+        layer.delay = clamped(layer.delay, to: MotionLayer.delayRange)
+        layer.path = MotionPath(
+            start: clamped(layer.path.start),
+            control: clamped(layer.path.control),
+            end: clamped(layer.path.end)
+        )
+    }
+
+    private func clamped(_ value: Double, to range: ClosedRange<Double>) -> Double {
+        guard value.isFinite else { return range.lowerBound }
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    private func clamped(_ point: MotionPoint) -> MotionPoint {
+        let range = MotionPoint.coordinateRange
+        return MotionPoint(
+            x: clamped(point.x, to: range),
+            y: clamped(point.y, to: range)
+        )
+    }
+
+    private func shifted(_ path: MotionPath, by offset: MotionPoint) -> MotionPath {
+        func shift(_ point: MotionPoint) -> MotionPoint {
+            let range = MotionPoint.coordinateRange
+            return MotionPoint(
+                x: clamped(point.x + offset.x, to: range),
+                y: clamped(point.y + offset.y, to: range)
+            )
+        }
+        return MotionPath(
+            start: shift(path.start),
+            control: shift(path.control),
+            end: shift(path.end)
+        )
     }
 }
 
@@ -273,14 +424,46 @@ extension MotionPart {
     }
 
     var studioDescription: String {
-        self == .paw ? "确认后出现在输入光标附近" : "连续确认后从光标上方探头"
+        self == .paw
+            ? "按键确认时在插入点附近出现，可叠放多枚爪印"
+            : "连击触发时从插入点上方探头，可叠放多个猫头"
+    }
+
+    var studioSymbol: String {
+        self == .paw ? "pawprint.fill" : "cat.fill"
+    }
+}
+
+extension MotionEffect {
+    var studioTitle: String {
+        switch self {
+        case .classic: return "经典"
+        case .pop: return "快进快出"
+        case .fade: return "淡入淡出"
+        }
+    }
+
+    var studioDescription: String {
+        switch self {
+        case .classic: return "保留原有时序与入场节奏。"
+        case .pop: return "缩短入场与退场阶段，让动作更利落。"
+        case .fade: return "柔和显现，并在结束前淡出。"
+        }
+    }
+
+    var studioSymbol: String {
+        switch self {
+        case .classic: return "circle.dashed"
+        case .pop: return "sparkles"
+        case .fade: return "circle.lefthalf.filled"
+        }
     }
 }
 
 final class MotionStudioPlaybackController: ObservableObject {
-    @Published private(set) var progress = 0.32
+    @Published private(set) var progress = 0.22
     @Published private(set) var isPlaying = false
-    @Published private(set) var duration: Double = MotionSettings().pawDuration
+    @Published private(set) var duration: Double = 0.62
 
     weak var renderer: MotionStudioCanvasNSView?
     private var timer: Timer?
@@ -304,7 +487,13 @@ final class MotionStudioPlaybackController: ObservableObject {
         stopTimer()
         isPlaying = false
         self.duration = max(duration, 0.001)
-        progress = 0.32
+        progress = 0.22
+        render()
+    }
+
+    func retime(duration: Double) {
+        self.duration = max(duration, 0.001)
+        progress = min(max(progress, 0), 1)
         render()
     }
 
@@ -389,15 +578,15 @@ final class MotionStudioCanvasNSView: NSView {
     var zoom = 1.0
     var canvasBackground: MotionStudioCanvasBackground = .paper
 
-    private var progress = 0.32
+    private var progress = 0.22
 
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setAccessibilityRole(.image)
-        setAccessibilityLabel("动效预览")
-        setAccessibilityHelp("在同一个输入光标位置预览当前选中的爪印或猫头。")
+        setAccessibilityLabel("多图层动效预览")
+        setAccessibilityHelp("预览当前分组全部图层的路径、延迟与动效。")
     }
 
     required init?(coder: NSCoder) {
@@ -453,30 +642,17 @@ final class MotionStudioCanvasNSView: NSView {
             x: canvas.width * 0.53,
             y: canvas.height * 0.62
         )
-        let pawPoint = HeiziArtworkGeometry.pawPoint(
-            above: caret,
+        let sceneDuration = max(settings.sceneDuration(for: selectedPart), 0.001)
+        var state = HeiziVisualState()
+        state.addComposition(
+            for: selectedPart,
+            at: caret,
             in: canvas,
             gentle: false,
-            settings: settings
+            now: -sceneDuration * progress,
+            settings: settings,
+            theme: store
         )
-
-        var state = HeiziVisualState()
-        switch selectedPart {
-        case .paw:
-            state.addPaw(
-                at: pawPoint,
-                gentle: false,
-                now: -settings.pawDuration * progress,
-                settings: settings
-            )
-        case .head:
-            state.addPeek(
-                above: pawPoint,
-                in: canvas,
-                now: -settings.headDuration * progress,
-                settings: settings
-            )
-        }
         return state
     }
 
@@ -545,12 +721,14 @@ final class MotionStudioCanvasNSView: NSView {
 
         context.setFillColor(caretColor)
         let caretHeight = min(24, max(16, bounds.height * 0.055))
-        context.fill(CGRect(
-            x: caret.x,
-            y: caret.y - caretHeight / 2,
-            width: 1.5,
-            height: caretHeight
-        ))
+        context.fill(
+            CGRect(
+                x: caret.x,
+                y: caret.y - caretHeight / 2,
+                width: 1.5,
+                height: caretHeight
+            )
+        )
 
         let caption = CTLineCreateWithAttributedString(
             NSAttributedString(
@@ -637,7 +815,7 @@ final class MotionStudioThumbnailNSView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         if let image {
-            drawImage(image, in: bounds.insetBy(dx: 8, dy: 8))
+            drawImage(image, in: bounds.insetBy(dx: 6, dy: 6))
             return
         }
 
@@ -651,7 +829,7 @@ final class MotionStudioThumbnailNSView: NSView {
                 opacity: 1
             )
         case .head:
-            let thumbnailSize = CGFloat(64)
+            let thumbnailSize = CGFloat(58)
             let faceRadius = thumbnailSize * 0.46 / 2
             HeiziArtwork.drawPeek(
                 in: context,

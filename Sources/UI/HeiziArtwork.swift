@@ -107,16 +107,26 @@ enum HeiziArtwork {
                          rect: CGRect,
                          progress: CGFloat,
                          opacity: CGFloat,
-                         image: CGImage? = nil) {
+                         image: CGImage? = nil,
+                         scale: CGFloat = 1) {
         let alpha = clamped(opacity)
         let phase = clamped(progress)
+        let artworkScale = max(0, scale)
         guard rect.width > 0, rect.height > 0, alpha > 0,
-              phase > 0, phase < 1 else { return }
+              phase > 0, phase < 1, artworkScale > 0 else { return }
 
         let enter = smoothstep(clamped(phase / 0.28))
         let exit = smoothstep(clamped((phase - 0.76) / 0.24))
         let visible = min(enter, 1 - exit)
         guard visible > 0 else { return }
+
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        if artworkScale != 1 {
+            ctx.translateBy(x: rect.midX, y: rect.midY)
+            ctx.scaleBy(x: artworkScale, y: artworkScale)
+            ctx.translateBy(x: -rect.midX, y: -rect.midY)
+        }
 
         if let image {
             let imageCenter = CGPoint(

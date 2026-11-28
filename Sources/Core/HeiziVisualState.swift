@@ -68,15 +68,138 @@ struct HeiziPeekMark {
     }
 }
 
+struct HeiziRenderedLayer {
+    let layerID: UUID
+    let part: MotionPart
+    let frame: CGRect
+    let opacity: CGFloat
+    let scale: CGFloat
+    let progress: CGFloat
+    let displayPhase: CGFloat
+    let image: CGImage?
+    let effect: MotionEffect
+}
+
+struct HeiziCompositionLayer {
+    let layer: MotionLayer
+    let baseFrame: CGRect
+    let image: CGImage?
+}
+
+struct HeiziComposition {
+    let part: MotionPart
+    let bornAt: TimeInterval
+    let endAt: TimeInterval
+    let canvas: CGRect
+    let gentle: Bool
+    let layers: [HeiziCompositionLayer]
+}
+
 /// Visual-only state. Positions and canvas rectangles use the y-down coordinate
 /// space of the flipped overlay view.
 struct HeiziVisualState {
     private(set) var paws: [HeiziPawMark] = []
     private(set) var peek: HeiziPeekMark?
+    private(set) var compositions: [HeiziComposition] = []
     private let maximumPawCount = 24
+    private let maximumCompositionCountPerPart = 32
+    private static let completeHeadDisplayPhase: CGFloat = 0.70
+    private static let gentlePawSizeScale = 13.0 / 19.0
+    private static let gentleClassicDurationScale = 0.42 / 0.62
 
     var hasArtwork: Bool {
-        !paws.isEmpty || peek != nil
+        !paws.isEmpty || peek != nil || !compositions.isEmpty
+    }
+
+    mutating func addComposition(for part: MotionPart,
+                                 at caret: CGPoint,
+                                 in canvas: CGRect,
+                                 gentle: Bool,
+                                 now: TimeInterval,
+                                 settings: MotionSettings,
+                                 theme: MotionThemeStore? = nil) {
+        guard canvas.width > 0, canvas.height > 0 else { return }
+
+        let headAnchor = HeiziArtworkGeometry.pawPoint(
+            above: caret,
+            in: canvas,
+            gentle: false,
+            settings: settings
+        )
+        var snapshots: [HeiziCompositionLayer] = []
+
+        for layer in settings.layers(for: part).prefix(MotionSettings.maximumLayers) {
+            let duration = Self.effectiveDuration(
+                of: layer,
+                part: part,
+                gentle: gentle
+            )
+            guard duration > 0 else { continue }
+
+            let baseFrame: CGRect?
+            switch part {
+            case .paw:
+                let size = Self.effectivePawSize(
+                    layer.size,
+                    gentle: gentle
+                )
+                let center = HeiziArtworkGeometry.pawPoint(
+                    above: caret,
+                    in: canvas,
+                    gentle: gentle,
+                    size: layer.size
+                )
+                baseFrame = CGRect(
+                    x: center.x - CGFloat(size) / 2,
+                    y: center.y - CGFloat(size) / 2,
+                    width: CGFloat(size),
+                    height: CGFloat(size)
+                )
+
+            case .head:
+                baseFrame = Self.peekRect(
+                    above: headAnchor,
+                    in: canvas,
+                    size: layer.size
+                )
+            }
+
+            guard let baseFrame, baseFrame.width > 0, baseFrame.height > 0 else {
+                continue
+            }
+            snapshots.append(
+                HeiziCompositionLayer(
+                    layer: layer,
+                    baseFrame: baseFrame,
+                    image: theme?.image(for: layer.id)
+                )
+            )
+        }
+
+        guard !snapshots.isEmpty else { return }
+        let endAt = snapshots.reduce(now) { latest, snapshot in
+            max(
+                latest,
+                now
+                    + Self.clampedDelay(snapshot.layer.delay)
+                    + Self.effectiveDuration(
+                        of: snapshot.layer,
+                        part: part,
+                        gentle: gentle
+                    )
+            )
+        }
+        compositions.append(
+            HeiziComposition(
+                part: part,
+                bornAt: now,
+                endAt: endAt,
+                canvas: canvas,
+                gentle: gentle,
+                layers: snapshots
+            )
+        )
+        trimCompositions(for: part)
     }
 
     mutating func addPaw(at center: CGPoint,
@@ -115,6 +238,7 @@ struct HeiziVisualState {
         if let peek, now - peek.bornAt >= peek.duration {
             self.peek = nil
         }
+        compositions.removeAll { now >= $0.endAt }
     }
 
     /// Returns whether this screen needs a frame now and whether its animation
@@ -131,6 +255,7 @@ struct HeiziVisualState {
     mutating func clear() {
         paws.removeAll()
         peek = nil
+        compositions.removeAll()
     }
 
     func isAnimating(at now: TimeInterval) -> Bool {
@@ -140,7 +265,22 @@ struct HeiziVisualState {
         if let peek, now - peek.bornAt < peek.duration {
             return true
         }
+        if compositions.contains(where: { now < $0.endAt }) {
+            return true
+        }
         return false
+    }
+
+    func renderedLayers(at now: TimeInterval) -> [HeiziRenderedLayer] {
+        compositions.flatMap { composition in
+            composition.layers.compactMap { snapshot in
+                renderedLayer(
+                    snapshot,
+                    composition: composition,
+                    at: now
+                )
+            }
+        }
     }
 
     func draw(in context: CGContext,
@@ -148,6 +288,19 @@ struct HeiziVisualState {
               theme: MotionThemeStore? = nil) {
         context.setAllowsAntialiasing(true)
         context.setShouldAntialias(true)
+
+        for composition in compositions {
+            for snapshot in composition.layers {
+                guard let layer = renderedLayer(
+                    snapshot,
+                    composition: composition,
+                    at: now
+                ) else {
+                    continue
+                }
+                draw(layer, in: context)
+            }
+        }
 
         for paw in paws {
             HeiziArtwork.drawPaw(
@@ -174,9 +327,19 @@ struct HeiziVisualState {
     private static func peekRect(above anchor: CGPoint,
                                  in canvas: CGRect,
                                  settings: MotionSettings) -> CGRect? {
+        peekRect(
+            above: anchor,
+            in: canvas,
+            size: settings.headSize
+        )
+    }
+
+    private static func peekRect(above anchor: CGPoint,
+                                 in canvas: CGRect,
+                                 size: Double) -> CGRect? {
         let configuredWidth = CGFloat(
             min(
-                max(settings.headSize, MotionSettings.headSizeRange.lowerBound),
+                max(size, MotionSettings.headSizeRange.lowerBound),
                 MotionSettings.headSizeRange.upperBound
             )
         )
@@ -194,6 +357,225 @@ struct HeiziVisualState {
         let x = min(max(preferredX, canvas.minX + 2), max(canvas.minX + 2, canvas.maxX - width - 2))
         return CGRect(x: x, y: y, width: width, height: height)
     }
+
+    private func renderedLayer(_ snapshot: HeiziCompositionLayer,
+                               composition: HeiziComposition,
+                               at now: TimeInterval) -> HeiziRenderedLayer? {
+        let delay = Self.clampedDelay(snapshot.layer.delay)
+        let duration = Self.effectiveDuration(
+            of: snapshot.layer,
+            part: composition.part,
+            gentle: composition.gentle
+        )
+        guard duration > 0 else { return nil }
+
+        let startsAt = composition.bornAt + delay
+        let endsAt = startsAt + duration
+        guard now >= startsAt, now < endsAt else { return nil }
+
+        let age = max(0, now - startsAt)
+        let progress = min(max(age / duration, 0), 1)
+        let offset = snapshot.layer.path.offset(at: progress)
+        let scale = Self.effectScale(
+            progress: progress,
+            age: age,
+            part: composition.part,
+            effect: snapshot.layer.effect
+        )
+        let frame = Self.clamped(
+            snapshot.baseFrame.offsetBy(
+                dx: CGFloat(offset.x),
+                dy: CGFloat(offset.y)
+            ),
+            in: composition.canvas,
+            scale: scale,
+            safeBottom: snapshot.baseFrame.maxY
+        )
+        let opacity = Self.effectOpacity(
+            progress: progress,
+            age: age,
+            duration: duration,
+            part: composition.part,
+            effect: snapshot.layer.effect,
+            gentle: composition.gentle
+        )
+
+        return HeiziRenderedLayer(
+            layerID: snapshot.layer.id,
+            part: composition.part,
+            frame: frame,
+            opacity: opacity,
+            scale: scale,
+            progress: CGFloat(progress),
+            displayPhase: composition.part == .head
+                && snapshot.layer.effect != .classic
+                ? Self.completeHeadDisplayPhase
+                : CGFloat(progress),
+            image: snapshot.image,
+            effect: snapshot.layer.effect
+        )
+    }
+
+    private func draw(_ layer: HeiziRenderedLayer,
+                      in context: CGContext) {
+        switch layer.part {
+        case .paw:
+            HeiziArtwork.drawPaw(
+                in: context,
+                center: CGPoint(x: layer.frame.midX, y: layer.frame.midY),
+                size: layer.frame.width * layer.scale,
+                rotation: 0,
+                opacity: layer.opacity,
+                image: layer.image
+            )
+
+        case .head:
+            HeiziArtwork.drawPeek(
+                in: context,
+                rect: layer.frame,
+                progress: layer.displayPhase,
+                opacity: layer.opacity,
+                image: layer.image,
+                scale: layer.scale
+            )
+        }
+    }
+
+    private static func effectOpacity(progress: Double,
+                                      age: TimeInterval,
+                                      duration: TimeInterval,
+                                      part: MotionPart,
+                                      effect: MotionEffect,
+                                      gentle: Bool) -> CGFloat {
+        switch effect {
+        case .classic:
+            switch part {
+            case .paw:
+                let fullOpacity = gentle ? 0.38 : 0.82
+                let fadeStart = duration * 0.58
+                if age <= fadeStart {
+                    return CGFloat(fullOpacity)
+                }
+                let remaining = (duration - age) / (duration - fadeStart)
+                return CGFloat(max(0, remaining) * fullOpacity)
+
+            case .head:
+                let enter = min(1, age / 0.18)
+                let exitStart = duration * 0.88
+                let exit = age <= exitStart
+                    ? 1
+                    : max(0, (duration - age) / (duration - exitStart))
+                return CGFloat(min(enter, exit))
+            }
+
+        case .pop:
+            let fadeIn = smoothstep(min(1, progress / 0.08))
+            let fadeOut = smoothstep(min(1, (1 - progress) / 0.12))
+            return CGFloat(min(fadeIn, fadeOut) * (gentle && part == .paw ? 0.55 : 1))
+
+        case .fade:
+            let fadeIn = smoothstep(min(1, progress / 0.22))
+            let fadeOut = smoothstep(min(1, (1 - progress) / 0.32))
+            return CGFloat(min(fadeIn, fadeOut) * (gentle && part == .paw ? 0.55 : 1))
+        }
+    }
+
+    private static func effectScale(progress: Double,
+                                    age: TimeInterval,
+                                    part: MotionPart,
+                                    effect: MotionEffect) -> CGFloat {
+        switch effect {
+        case .classic:
+            guard part == .paw else { return 1 }
+            let entrance = min(1, age / 0.12)
+            let eased = 1 - pow(1 - entrance, 3)
+            return CGFloat(0.88 + 0.12 * eased)
+
+        case .fade:
+            return 1
+
+        case .pop:
+            if progress < 0.18 {
+                return CGFloat(0.48 + smoothstep(progress / 0.18) * 0.70)
+            }
+            if progress < 0.32 {
+                return CGFloat(1.18 - smoothstep((progress - 0.18) / 0.14) * 0.18)
+            }
+            if progress < 0.78 {
+                return 1
+            }
+            return CGFloat(1 - smoothstep((progress - 0.78) / 0.22) * 0.38)
+        }
+    }
+
+    private static func clamped(_ frame: CGRect,
+                                in canvas: CGRect,
+                                scale: CGFloat,
+                                safeBottom: CGFloat) -> CGRect {
+        let safeScale = max(1, scale)
+        let scaledWidth = frame.width * safeScale
+        let scaledHeight = frame.height * safeScale
+        let halfWidth = scaledWidth / 2
+        let halfHeight = scaledHeight / 2
+        let centerX = min(
+            max(frame.midX, canvas.minX + halfWidth),
+            max(canvas.minX + halfWidth, canvas.maxX - halfWidth)
+        )
+        let minimumCenterY = canvas.minY + halfHeight
+        let maximumScreenCenterY = max(
+            minimumCenterY,
+            canvas.maxY - halfHeight
+        )
+        let safeCenterY = safeBottom - halfHeight
+        let centerY = min(
+            max(frame.midY, minimumCenterY),
+            max(minimumCenterY, min(maximumScreenCenterY, safeCenterY))
+        )
+        return CGRect(
+            x: centerX - frame.width / 2,
+            y: centerY - frame.height / 2,
+            width: frame.width,
+            height: frame.height
+        )
+    }
+
+    private static func smoothstep(_ value: Double) -> Double {
+        let clamped = min(max(value, 0), 1)
+        return clamped * clamped * (3 - 2 * clamped)
+    }
+
+    private static func clampedDelay(_ delay: Double) -> TimeInterval {
+        min(
+            max(delay, MotionSettings.delayRange.lowerBound),
+            MotionSettings.delayRange.upperBound
+        )
+    }
+
+    private static func effectiveDuration(of layer: MotionLayer,
+                                          part: MotionPart,
+                                          gentle: Bool) -> TimeInterval {
+        let duration = max(0, layer.duration)
+        guard part == .paw, gentle, layer.effect == .classic else {
+            return duration
+        }
+        return duration * gentleClassicDurationScale
+    }
+
+    private static func effectivePawSize(_ size: Double,
+                                         gentle: Bool) -> Double {
+        gentle ? size * gentlePawSizeScale : size
+    }
+
+    private mutating func trimCompositions(for part: MotionPart) {
+        var excess = compositions.filter { $0.part == part }.count
+            - maximumCompositionCountPerPart
+        guard excess > 0 else { return }
+        compositions.removeAll { composition in
+            guard composition.part == part, excess > 0 else { return false }
+            excess -= 1
+            return true
+        }
+    }
 }
 
 enum HeiziArtworkGeometry {
@@ -203,9 +585,21 @@ enum HeiziArtworkGeometry {
                          in canvas: CGRect,
                          gentle: Bool,
                          settings: MotionSettings = MotionSettings()) -> CGPoint {
+        pawPoint(
+            above: caret,
+            in: canvas,
+            gentle: gentle,
+            size: settings.pawSize
+        )
+    }
+
+    static func pawPoint(above caret: CGPoint,
+                         in canvas: CGRect,
+                         gentle: Bool,
+                         size: Double) -> CGPoint {
         let configuredSize = CGFloat(
             min(
-                max(settings.pawSize, MotionSettings.pawSizeRange.lowerBound),
+                max(size, MotionSettings.pawSizeRange.lowerBound),
                 MotionSettings.pawSizeRange.upperBound
             )
         )

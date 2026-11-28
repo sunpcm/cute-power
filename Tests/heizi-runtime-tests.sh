@@ -59,7 +59,7 @@ fi
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
       "$repo_root/Resources/Info.plist") ( $(/usr/libexec/PlistBuddy \
       -c 'Print :CFBundleVersion' "$repo_root/Resources/Info.plist") )" \
-      != "0.2.0 ( 2 )" ]]; then
+      != "0.3.0 ( 3 )" ]]; then
   print -u2 "heizi-runtime-tests: FAIL: app version and build number are not synchronized"
   exit 1
 fi
@@ -82,6 +82,11 @@ done
 if ! grep -Fq 'MotionThemeStore.shared' "$repo_root/Sources/App/AppDelegate.swift" \
    || ! grep -Fq 'MotionThemeStore.shared' "$repo_root/Sources/UI/OverlayWindow.swift"; then
   print -u2 "heizi-runtime-tests: FAIL: runtime paths do not share MotionThemeStore.shared"
+  exit 1
+fi
+
+if ! grep -Fq 'addComposition' "$repo_root/Sources/App/AppDelegate.swift"; then
+  print -u2 "heizi-runtime-tests: FAIL: global input does not use the composition runtime"
   exit 1
 fi
 

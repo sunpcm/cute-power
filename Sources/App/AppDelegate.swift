@@ -500,26 +500,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         guard entry.view.bounds.contains(caretPoint) else { return }
 
         let settings = MotionThemeStore.shared.settings
-        let artworkPoint = HeiziArtworkGeometry.pawPoint(
-            above: caretPoint,
-            in: entry.view.bounds,
-            gentle: gentle,
-            settings: settings
-        )
-
+        let canvas = entry.view.bounds
         let now = ProcessInfo.processInfo.systemUptime
-        entry.view.visualState.addPaw(
-            at: artworkPoint,
+        entry.view.visualState.addComposition(
+            for: .paw,
+            at: caretPoint,
+            in: canvas,
             gentle: gentle,
             now: now,
-            settings: settings
+            settings: settings,
+            theme: MotionThemeStore.shared
         )
         if startPeek {
-            entry.view.visualState.addPeek(
-                above: artworkPoint,
-                in: entry.view.bounds,
+            entry.view.visualState.addComposition(
+                for: .head,
+                at: caretPoint,
+                in: canvas,
+                gentle: false,
                 now: now,
-                settings: settings
+                settings: settings,
+                theme: MotionThemeStore.shared
             )
         }
         entry.view.needsDisplay = true
