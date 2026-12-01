@@ -24,9 +24,26 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    @discardableResult
+    func commitPendingEdits() -> Bool {
+        guard let window,
+              let editor = window.firstResponder as? NSTextView,
+              editor.isFieldEditor else {
+            return model.commitPendingSettings()
+        }
+        if !window.makeFirstResponder(nil) {
+            window.endEditing(for: nil)
+        }
+        return model.commitPendingSettings()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        commitPendingEdits()
+        return true
+    }
+
     func windowWillClose(_ notification: Notification) {
         playback.stopClock()
-        model.commitPendingSettings()
     }
 
     private func makeWindowIfNeeded() -> NSWindow {
@@ -43,7 +60,7 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
         window.title = "cute power 动效工作台"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
+        window.isMovableByWindowBackground = false
         window.minSize = NSSize(width: 960, height: 640)
         window.contentMinSize = NSSize(width: 960, height: 640)
         window.isReleasedWhenClosed = false

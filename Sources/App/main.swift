@@ -10,6 +10,7 @@ import AppKit
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)  // 只驻留菜单栏，不占 Dock
+MenuBarController.installApplicationMenu()
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

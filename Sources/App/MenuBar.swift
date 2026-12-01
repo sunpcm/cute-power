@@ -27,6 +27,85 @@ final class MenuBarController: NSObject {
         buildMenu()
     }
 
+    static func installApplicationMenu() {
+        let mainMenu = NSMenu(title: "Main Menu")
+
+        let applicationItem = NSMenuItem()
+        applicationItem.title = "cute power"
+        mainMenu.addItem(applicationItem)
+        let applicationMenu = NSMenu(title: "cute power")
+        applicationItem.submenu = applicationMenu
+
+        let quit = NSMenuItem(
+            title: "退出 cute power",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        quit.keyEquivalentModifierMask = [.command]
+        quit.target = NSApp
+        applicationMenu.addItem(quit)
+
+        let editItem = NSMenuItem()
+        editItem.title = "编辑"
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        editItem.submenu = editMenu
+
+        editMenu.addItem(
+            NSMenuItem(
+                title: "撤销",
+                action: Selector(("undo:")),
+                keyEquivalent: "z"
+            )
+        )
+        let redo = NSMenuItem(
+            title: "重做",
+            action: Selector(("redo:")),
+            keyEquivalent: "z"
+        )
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redo)
+        editMenu.addItem(.separator())
+        editMenu.addItem(
+            NSMenuItem(
+                title: "剪切",
+                action: #selector(NSText.cut(_:)),
+                keyEquivalent: "x"
+            )
+        )
+        editMenu.addItem(
+            NSMenuItem(
+                title: "复制",
+                action: #selector(NSText.copy(_:)),
+                keyEquivalent: "c"
+            )
+        )
+        editMenu.addItem(
+            NSMenuItem(
+                title: "粘贴",
+                action: #selector(NSText.paste(_:)),
+                keyEquivalent: "v"
+            )
+        )
+        editMenu.addItem(
+            NSMenuItem(
+                title: "删除",
+                action: #selector(NSText.delete(_:)),
+                keyEquivalent: ""
+            )
+        )
+        editMenu.addItem(.separator())
+        editMenu.addItem(
+            NSMenuItem(
+                title: "全选",
+                action: #selector(NSText.selectAll(_:)),
+                keyEquivalent: "a"
+            )
+        )
+
+        NSApp.mainMenu = mainMenu
+    }
+
     private func buildMenu() {
         let title = NSMenuItem(title: "cute power", action: nil, keyEquivalent: "")
         title.isEnabled = false
@@ -46,10 +125,11 @@ final class MenuBarController: NSObject {
         menu.addItem(.separator())
 
         let quit = NSMenuItem(
-            title: "退出",
+            title: "退出 cute power",
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
+        quit.target = NSApp
         menu.addItem(quit)
         statusItem.menu = menu
     }

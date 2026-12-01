@@ -59,7 +59,7 @@ fi
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
       "$repo_root/Resources/Info.plist") ( $(/usr/libexec/PlistBuddy \
       -c 'Print :CFBundleVersion' "$repo_root/Resources/Info.plist") )" \
-      != "0.3.0 ( 3 )" ]]; then
+      != "0.3.1 ( 4 )" ]]; then
   print -u2 "heizi-runtime-tests: FAIL: app version and build number are not synchronized"
   exit 1
 fi
@@ -87,6 +87,48 @@ fi
 
 if ! grep -Fq 'addComposition' "$repo_root/Sources/App/AppDelegate.swift"; then
   print -u2 "heizi-runtime-tests: FAIL: global input does not use the composition runtime"
+  exit 1
+fi
+
+studio_window="$repo_root/Sources/UI/MotionStudioWindow.swift"
+if ! grep -Fq 'window.isMovableByWindowBackground = false' "$studio_window" \
+   || ! grep -Fq 'func commitPendingEdits() -> Bool' "$studio_window" \
+   || ! grep -Fq 'guard let window,' "$studio_window" \
+   || ! grep -Fq 'return model.commitPendingSettings()' "$studio_window"; then
+  print -u2 "heizi-runtime-tests: FAIL: studio window movement or lazy save guard is missing"
+  exit 1
+fi
+
+menu_bar="$repo_root/Sources/App/MenuBar.swift"
+if ! grep -Fq 'MenuBarController.installApplicationMenu()' "$repo_root/Sources/App/main.swift" \
+   || ! grep -Fq 'NSApp.mainMenu = mainMenu' "$menu_bar" \
+   || [[ "$(grep -Fc 'quit.target = NSApp' "$menu_bar")" -lt 2 ]] \
+   || ! grep -Fq 'action: Selector(("undo:"))' "$menu_bar" \
+   || ! grep -Fq 'action: Selector(("redo:"))' "$menu_bar"; then
+  print -u2 "heizi-runtime-tests: FAIL: application quit menu does not target NSApp"
+  exit 1
+fi
+
+path_editor="$repo_root/Sources/UI/MotionStudioPathEditor.swift"
+if ! awk '
+  /\.contentShape\(Circle\(\)\)/ { shape = NR }
+  /\.gesture\(/ { gesture = NR }
+  /\.position\(position\)/ { position = NR }
+  END { exit(shape && gesture && position && shape < gesture && gesture < position ? 0 : 1) }
+' "$path_editor"; then
+  print -u2 "heizi-runtime-tests: FAIL: path drag hit area is not limited before positioning"
+  exit 1
+fi
+
+if ! grep -Fq 'translation: value.translation' "$path_editor" \
+   || ! grep -Fq 'originOnBoard.x + translation.width' "$path_editor" \
+   || ! grep -Fq 'originOnBoard.y + translation.height' "$path_editor"; then
+  print -u2 "heizi-runtime-tests: FAIL: path handles do not apply drag translation from the anchor"
+  exit 1
+fi
+
+if ! grep -Fq 'motionStudioWindow?.commitPendingEdits()' "$app_delegate"; then
+  print -u2 "heizi-runtime-tests: FAIL: app termination does not flush studio edits"
   exit 1
 fi
 

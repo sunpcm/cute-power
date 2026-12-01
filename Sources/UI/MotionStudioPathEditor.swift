@@ -6,6 +6,7 @@ struct MotionStudioPathEditor: View {
     let onEditingChanged: (Bool) -> Void
 
     @State private var activeAnchor: PathAnchor = .end
+    @State private var activeDrag: PathDrag?
 
     private let coordinateSpaceName = "cute-power-path-board"
 
@@ -128,22 +129,48 @@ struct MotionStudioPathEditor: View {
         )
         .shadow(color: .black.opacity(isActive ? 0.20 : 0.08), radius: 3, y: 1)
         .contentShape(Circle())
-        .position(position)
-        .zIndex(isActive ? 2 : 1)
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named(coordinateSpaceName))
                 .onChanged { value in
                     activeAnchor = anchor
-                    onEditingChanged(true)
+                    let origin: MotionPoint
+                    if let activeDrag, activeDrag.anchor == anchor {
+                        origin = activeDrag.origin
+                    } else {
+                        origin = point
+                        activeDrag = PathDrag(anchor: anchor, origin: origin)
+                        onEditingChanged(true)
+                    }
                     setPoint(
                         anchor,
-                        to: metrics.motionPoint(for: value.location)
+                        to: draggedPoint(
+                            origin: origin,
+                            translation: value.translation,
+                            metrics: metrics
+                        )
                     )
                 }
-                .onEnded { _ in
+                .onEnded { value in
+                    let origin: MotionPoint
+                    if let activeDrag, activeDrag.anchor == anchor {
+                        origin = activeDrag.origin
+                    } else {
+                        origin = point
+                    }
+                    setPoint(
+                        anchor,
+                        to: draggedPoint(
+                            origin: origin,
+                            translation: value.translation,
+                            metrics: metrics
+                        )
+                    )
+                    activeDrag = nil
                     onEditingChanged(false)
                 }
         )
+        .position(position)
+        .zIndex(isActive ? 2 : 1)
         .accessibilityLabel("\(anchor.title)控制点")
         .accessibilityValue(
             String(
@@ -152,6 +179,19 @@ struct MotionStudioPathEditor: View {
                 point.y
             )
         )
+    }
+
+    private func draggedPoint(
+        origin: MotionPoint,
+        translation: CGSize,
+        metrics: PathBoardMetrics
+    ) -> MotionPoint {
+        let originOnBoard = metrics.screenPoint(for: origin)
+        let translated = CGPoint(
+            x: originOnBoard.x + translation.width,
+            y: originOnBoard.y + translation.height
+        )
+        return metrics.motionPoint(for: translated)
     }
 
     private func drawBoard(
@@ -393,6 +433,11 @@ private enum PathAnchor: CaseIterable, Hashable {
         case .end: return "E"
         }
     }
+}
+
+private struct PathDrag {
+    let anchor: PathAnchor
+    let origin: MotionPoint
 }
 
 private enum PathCoordinate {

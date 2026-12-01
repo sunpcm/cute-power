@@ -33,12 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         }
     )
 
-    private lazy var motionStudioWindow = MotionStudioWindow(
-        store: MotionThemeStore.shared,
-        onTryTyping: { [weak self] in
-            self?.tryWindow.show()
-        }
-    )
+    private var motionStudioWindow: MotionStudioWindow?
 
     private enum GlobalKeyAction {
         case text
@@ -59,11 +54,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if opensStudioOnly {
-                self.motionStudioWindow.show()
+                self.openMotionStudio()
             } else {
                 self.tryWindow.show()
             }
         }
+    }
+
+    func applicationShouldTerminate(
+        _ sender: NSApplication
+    ) -> NSApplication.TerminateReply {
+        motionStudioWindow?.commitPendingEdits()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -610,6 +612,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     }
 
     func openMotionStudio() {
-        motionStudioWindow.show()
+        let window = motionStudioWindow ?? MotionStudioWindow(
+            store: MotionThemeStore.shared,
+            onTryTyping: { [weak self] in
+                self?.tryWindow.show()
+            }
+        )
+        motionStudioWindow = window
+        window.show()
     }
 }

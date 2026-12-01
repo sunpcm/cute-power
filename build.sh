@@ -171,9 +171,10 @@ if [[ "$MAKE_UNIVERSAL" == true ]]; then
   verify_minos "$INTEL_SLICE" "x86_64"
   lipo -create "$ARM_SLICE" "$INTEL_SLICE" \
     -output "$STAGE/Contents/MacOS/${APP_NAME}"
-  lipo "$STAGE/Contents/MacOS/${APP_NAME}" -verify_arch arm64 x86_64
-  verify_minos "$STAGE/Contents/MacOS/${APP_NAME}" "arm64"
-  verify_minos "$STAGE/Contents/MacOS/${APP_NAME}" "x86_64"
+  for arch in arm64 x86_64; do
+    lipo "$STAGE/Contents/MacOS/${APP_NAME}" -verify_arch "$arch"
+    verify_minos "$STAGE/Contents/MacOS/${APP_NAME}" "$arch"
+  done
   rm -f "$ARM_SLICE" "$INTEL_SLICE"
 else
   compile_binary "$BUILD_ARCH" "$STAGE/Contents/MacOS/${APP_NAME}"
@@ -193,9 +194,9 @@ BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$STAGE/Cont
 if [[ "$DISPLAY_NAME" != "cute power" \
    || "$BUNDLE_ID" != "io.github.sunpcm.cute-power" \
    || "$EXECUTABLE" != "CutePower" \
-   || "$VERSION" != "0.3.0" \
-   || "$BUILD_NUMBER" != "3" ]]; then
-  echo "错误：App 元数据不符合 cute power 0.3.0 (3) 的版本约定。" >&2
+   || "$VERSION" != "0.3.1" \
+   || "$BUILD_NUMBER" != "4" ]]; then
+  echo "错误：App 元数据不符合 cute power 0.3.1 (4) 的版本约定。" >&2
   exit 1
 fi
 
