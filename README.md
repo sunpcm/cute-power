@@ -6,6 +6,10 @@
 
 *离屏示意，取词、连击与探头节奏以实际 App 为准。*
 
+## 安装
+
+支持 macOS 12 及以上版本，Apple 芯片和 Intel Mac 使用同一个安装包。下载通用 DMG，将 CutePower 拖到「应用程序」后打开。给设计师试用可选 ZIP，内含相同的安装包、「双爪轻跃」示例主题和中文说明。[下载最新版本](https://github.com/sunpcm/cute-power/releases/latest)
+
 ## 试试手感
 
 启动后直接在“cute power”窗口切到中文输入法。输入 `nihao`，按空格选出“你好”，光标上方会留下一枚爪印。连续确认 8 个词，每两次间隔不超过 2 秒，猫头会从插入点上方探出。试打窗口无需辅助功能授权。
@@ -58,7 +62,7 @@
 
 ### 主题兼容
 
-`0.3.0` 写出 `.cutepower` v2，保存多图层、逐层图片、路径、延迟和效果。v2 需要由 `0.3.0` 或更高版本接收。`0.3.0` 仍可读入 `0.2.0` 的 v1 文件，旧单图会落到对应分组的第一层，再次导出时写为 v2。`0.3.1 (4)` 是本地试用补丁版，没有提高主题兼容边界。
+从 `0.3.0` 起，导出的 `.cutepower` 使用 v2，保存多图层、逐层图片、路径、延迟和效果。v2 需要由 `0.3.0` 或更高版本接收。新版也可读入 `0.2.0` 的 v1 文件，旧单图会落到对应分组的第一层，再次导出时写为 v2。
 
 ## 权限与隐私
 
@@ -80,7 +84,7 @@ cd cute-power
 ./build.sh
 ```
 
-产物为 `build/CutePower.app`，可执行文件仍为 `CutePower`，Bundle ID 仍为 `io.github.sunpcm.cute-power`，显示名严格为 `cute power`。本地试用版本为 `0.3.1 (4)`，尚未发布。构建使用 ad-hoc 签名，不需要开发者证书。
+产物为 `build/CutePower.app`，可执行文件仍为 `CutePower`，Bundle ID 仍为 `io.github.sunpcm.cute-power`，显示名严格为 `cute power`。构建使用 ad-hoc 签名。
 
 ```bash
 ./build.sh --run
