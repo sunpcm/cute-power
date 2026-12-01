@@ -1,6 +1,6 @@
 # cute power
 
-[cute power](https://github.com/sunpcm/cute-power) 是一个 macOS 中文输入节奏小工具。应用显示名与所有用户可见品牌均为 **cute power**，项目公开派生自 [sqlsec/powermode-mac](https://github.com/sqlsec/powermode-mac)，保留 MIT 许可。
+**cute power** 是一款由 [sunpcm](https://github.com/sunpcm) 独立维护的 macOS 打字动效应用，专注于中文输入的节奏反馈和个性化动效。打字时留下爪印，连击时让猫头探出，还可以在内置动效工作台中制作、预览和分享自己的主题。
 
 ![cute power 试打与探头示意](docs/typing-demo.gif)
 
@@ -8,7 +8,14 @@
 
 ## 安装
 
-支持 macOS 12 及以上版本，Apple 芯片和 Intel Mac 使用同一个安装包。下载通用 DMG，将 CutePower 拖到「应用程序」后打开。给设计师试用可选 ZIP，内含相同的安装包、「双爪轻跃」示例主题和中文说明。[下载最新版本](https://github.com/sunpcm/cute-power/releases/latest)
+支持 macOS 12 及以上版本，Apple 芯片和 Intel Mac 使用同一个安装包。
+
+**[从 GitHub Releases 下载最新版本](https://github.com/sunpcm/cute-power/releases/latest)**
+
+- 日常安装选择通用 DMG（`*-universal.dmg`），将 CutePower 拖到「应用程序」后打开。
+- 设计师试用选择 ZIP（`*-Mac.zip`），内含同一份通用安装包、「双爪轻跃」示例主题和中文说明。
+
+更新旧版时，先从菜单栏退出 cute power，再将新版拖到「应用程序」并选择「替换」。其他版本可以在 [Releases](https://github.com/sunpcm/cute-power/releases) 中查看。
 
 ## 试试手感
 
@@ -109,3 +116,7 @@ Tests/heizi-art-preview.sh /tmp/cute-power-demo.gif
 合成测试覆盖节奏、命中尺寸、屏幕边界、图片回退接口和试打提交边界。真实第三方中文输入法、辅助功能授权、多显示器、多图层播放、路径方向与 v1 主题导入仍需按发布清单手工验收。
 
 开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本变化见 [CHANGELOG.md](CHANGELOG.md)。
+
+## 开源许可与致谢
+
+本项目采用 [MIT 许可](LICENSE)。早期实现基于 [sqlsec/powermode-mac](https://github.com/sqlsec/powermode-mac) 的开源代码，感谢原项目作者及贡献者。原作者的版权声明与许可文本保留在 LICENSE 文件中。
