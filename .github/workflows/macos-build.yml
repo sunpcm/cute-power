@@ -1,0 +1,37 @@
+name: Build macOS DMG
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build universal DMG
+        run: ./build.sh --universal --dmg
+
+      - name: Verify DMG
+        shell: bash
+        run: |
+          shopt -s nullglob
+          dmgs=(build/CutePower-*.dmg)
+          if [[ ${#dmgs[@]} -ne 1 || ! -f "${dmgs[0]:-}" || ! -s "${dmgs[0]:-}" ]]; then
+            echo "::error::Expected exactly one non-empty CutePower DMG"
+            exit 1
+          fi
+          hdiutil verify "${dmgs[0]}"
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v7
+        with:
+          name: CutePower-universal-${{ github.sha }}-${{ github.run_attempt }}
+          path: build/CutePower-*.dmg
+          if-no-files-found: error
