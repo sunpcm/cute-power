@@ -106,7 +106,7 @@ Tests/heizi-art-preview.sh /tmp/cute-power-demo.gif
 | Bundle ID | `io.github.sunpcm.cute-power` |
 | 显示名 | `cute power` |
 | 版本 | `0.4.0 (10)` |
-| 发布状态 | 本地试用，未发布 |
+| 发布状态 | [GitHub 正式版 v0.4.0](https://github.com/sunpcm/cute-power/releases/tag/v0.4.0) |
 | `.cutepower` 写出格式 | v2、v3，依据作品使用的功能选择 |
 | `.cutepower` 读取格式 | v1、v2、v3 |
 

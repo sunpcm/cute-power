@@ -13,7 +13,7 @@
 **[从 GitHub Releases 下载最新版本](https://github.com/sunpcm/cute-power/releases/latest)**
 
 - 日常安装选择通用 DMG（`*-universal.dmg`），将 CutePower 拖到「应用程序」后打开。
-- 收到本地试用 ZIP 后，先解压并安装里面的 DMG。构建 10 随附「星星弹出」作品和操作卡，可以直接导入工作台体验关键帧。构建 9 的三套内置主题在构建 10 中也可以打开。
+- 给设计师试用可下载同页的 `CutePower-0.4.0-Mac.zip`。解压后安装里面的 DMG，在“动效工作台”导入「星星弹出」体验关键帧。包内还附有操作卡、对比动图和三套内置主题的制作配方。
 
 更新旧版时，先从菜单栏退出 cute power，再将新版拖到「应用程序」并选择「替换」。其他版本可以在 [Releases](https://github.com/sunpcm/cute-power/releases) 中查看。
 
