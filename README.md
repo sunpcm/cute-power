@@ -159,6 +159,8 @@ open build/CutePower.app --args --studio
 
 `--universal` 同时构建 Apple Silicon 与 Intel slice，逐个核对 macOS 12.0 后合并并签名。`--studio` 只打开动效工作台，便于 QA 与设计交付。
 
+每次推送到 `main`（包括 PR 合并）都会触发 GitHub Actions 的「Build macOS DMG」。构建成功后，在对应 commit 的运行详情页 Artifacts 区下载 `CutePower-universal-<commit SHA>-<运行次数>`，解压即可获得通用 DMG。该产物仅为工作流构建产物，仍使用 ad-hoc 签名，不会创建 GitHub Release。
+
 ## 复测
 
 ```bash
