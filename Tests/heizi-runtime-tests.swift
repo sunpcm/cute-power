@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 
 @main
 enum HeiziRuntimeTests {
@@ -11,8 +12,16 @@ enum HeiziRuntimeTests {
         testConfiguredMotionBounds()
         testHeadImageFullAspectAndOrientation()
         testCompositionDelayPathAndEffects()
+        testCompositionProbabilityAndFade()
+        testCompositionCustomCurvesAndEasing()
         testHeadCompositionLifecycleAndBounds()
         testCompositionRetriggerAndMemoryBounds()
+        do {
+            try testPianoPhraseRendering()
+        } catch {
+            fail("piano phrase rendering: \(error)")
+        }
+        testPianoPhraseOverlap()
         testSecureSubtreeTraversal()
         testIdleOverlayFramePolicy()
         print("heizi-runtime-tests: PASS")
@@ -234,6 +243,353 @@ enum HeiziRuntimeTests {
             topInside.red > topInside.blue && bottomInside.blue > bottomInside.red,
             "head image top and bottom rows keep their intended y direction"
         )
+    }
+
+    private static func testCompositionProbabilityAndFade() {
+        let canvas = CGRect(x: 0, y: 0, width: 360, height: 260)
+        let caret = CGPoint(x: 180, y: 210)
+        var settings = MotionSettings()
+        var first = MotionLayer(part: .head)
+        require(first.appearanceProbability == 1
+                && first.fadeInFraction == 0.22
+                && first.fadeOutFraction == 0.32, "legacy layer defaults")
+        first.duration = 2
+        first.effect = .fade
+        first.appearanceProbability = 0.5
+        var second = MotionLayer(part: .head)
+        second.appearanceProbability = 0.5
+        var never = MotionLayer(part: .head)
+        never.appearanceProbability = 0
+        let always = MotionLayer(part: .head)
+        settings.setLayers([first, second, never, always], for: .head)
+        var state = HeiziVisualState()
+        var rolls: [UUID] = []
+        let roll: (UUID) -> Double = { id in
+            rolls.append(id)
+            return id == first.id ? 0 : 0.5
+        }
+        state.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                             now: 10, settings: settings, headEventID: 1,
+                             probabilityRoll: roll)
+        require(rolls == [first.id, second.id], "independent rolls; endpoints skip RNG")
+        require(state.renderedLayers(at: 10.5).map(\.layerID) == [first.id, always.id],
+                "strict probability threshold and guaranteed layer")
+        if let context = makeRenderContext(width: 360, height: 260) {
+            state.draw(in: context, now: 10.5)
+            state.draw(in: context, now: 10.6)
+        } else {
+            fail("probability render context")
+        }
+        state.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                             now: 10.7, settings: settings, phraseGesture: .halfPeek,
+                             headEventID: 1, probabilityRoll: roll)
+        require(rolls.count == 2 && state.compositions.first?.phraseGesture == .halfPeek
+                && state.compositions.first?.layers.count == 2,
+                "draw and same-key upgrade preserve sampled snapshots")
+
+        settings.setLayers([first, never], for: .head)
+        for phraseFirst in [false, true] {
+            var missed = HeiziVisualState()
+            var count = 0
+            let miss: (UUID) -> Double = { _ in count += 1; return 0.9 }
+            let hit: (UUID) -> Double = { _ in count += 1; return 0 }
+            missed.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                                  now: 20, settings: settings,
+                                  phraseGesture: phraseFirst ? .halfPeek : nil,
+                                  headEventID: 2, probabilityRoll: miss)
+            missed.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                                  now: 20.1, settings: settings,
+                                  phraseGesture: phraseFirst ? nil : .halfPeek,
+                                  headEventID: 2, probabilityRoll: hit)
+            require(count == 1 && !missed.hasArtwork && !missed.isAnimating(at: 20.1),
+                    "all-miss head event cannot reroll or revive in either source order")
+            missed.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                                  now: 20.2, settings: settings, headEventID: 3,
+                                  probabilityRoll: hit)
+            require(count == 2 && missed.hasArtwork, "different key samples independently")
+        }
+        settings.setLayers([never], for: .head)
+        var zero = HeiziVisualState()
+        zero.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                            now: 30, settings: settings, headEventID: 4,
+                            probabilityRoll: { _ in fail("zero probability RNG") })
+        settings.setLayers([always], for: .head)
+        zero.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                            now: 30.1, settings: settings, phraseGesture: .nod,
+                            headEventID: 4, probabilityRoll: { _ in fail("duplicate RNG") })
+        require(!zero.hasArtwork, "zero-only group remembers key even if settings change")
+
+        var paw = MotionLayer(part: .paw)
+        paw.duration = 1
+        paw.delay = 0.5
+        paw.effect = .fade
+        func opacity(_ effect: MotionEffect, _ enter: Double, _ exit: Double,
+                     _ progress: Double, gentle: Bool = false) -> CGFloat {
+            var layer = paw
+            layer.effect = effect
+            layer.fadeInFraction = enter
+            layer.fadeOutFraction = exit
+            var local = MotionSettings()
+            local.setLayers([layer], for: .paw)
+            var visual = HeiziVisualState()
+            visual.addComposition(for: .paw, at: caret, in: canvas, gentle: gentle,
+                                  now: 0, settings: local,
+                                  probabilityRoll: { _ in fail("default probability RNG") })
+            guard let frame = visual.renderedLayers(at: 0.5 + progress).first else {
+                fail("fade frame at \(progress)")
+            }
+            return frame.opacity
+        }
+        require(abs(opacity(.fade, 0.22, 0.32, 0.11) - 0.5) < 0.001,
+                "default fade-in midpoint")
+        require(abs(opacity(.fade, 0.22, 0.32, 0.84) - 0.5) < 0.001,
+                "default fade-out midpoint")
+        require(abs(opacity(.fade, 0.4, 0.6, 0.2) - 0.5) < 0.001
+                && abs(opacity(.fade, 0.4, 0.6, 0.7) - 0.5) < 0.001,
+                "custom fade segments meet at full opacity")
+        require(opacity(.fade, 0, 0, 0) == 1
+                && opacity(.fade, 0, 0, 0.999) == 1
+                && opacity(.fade, 0, 1, 0) == 1
+                && opacity(.fade, 1, 0, 0) == 0,
+                "zero-length phases are instantaneous; fraction one is valid")
+        require(abs(opacity(.fade, 0, 0, 0.5, gentle: true) - 0.55) < 0.001,
+                "gentle fade multiplier remains unchanged")
+        for effect in [MotionEffect.classic, .pop] {
+            require(opacity(effect, 0, 0, 0.03) == opacity(effect, 0.4, 0.6, 0.03)
+                    && opacity(effect, 0, 0, 0.95) == opacity(effect, 0.4, 0.6, 0.95),
+                    "non-fade actions ignore custom fade ratios")
+        }
+    }
+
+    private static func testCompositionCustomCurvesAndEasing() {
+        let canvas = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let caret = CGPoint(x: 500, y: 650)
+        let curve = MotionPath(start: MotionPoint(x: -48, y: -40),
+                               control: MotionPoint(x: 16, y: -100),
+                               end: MotionPoint(x: 64, y: -20))
+        let opacity = [
+            MotionKeyframe(time: 0, value: 0.2),
+            MotionKeyframe(time: 0.25, value: 0.8),
+            MotionKeyframe(time: 0.625, value: 0.35),
+            MotionKeyframe(time: 1, value: 0.95),
+        ]
+        let scale = [
+            MotionKeyframe(time: 0, value: 0),
+            MotionKeyframe(time: 0.125, value: 1.5),
+            MotionKeyframe(time: 0.75, value: 0.5),
+            MotionKeyframe(time: 1, value: 2),
+        ]
+
+        func state(_ layer: MotionLayer, part: MotionPart, gentle: Bool = false,
+                   gesture: PianoPhraseGesture? = nil, in bounds: CGRect? = nil,
+                   at point: CGPoint? = nil) -> HeiziVisualState {
+            var settings = MotionSettings()
+            settings.setLayers([layer], for: part)
+            var visual = HeiziVisualState()
+            visual.addComposition(for: part, at: point ?? caret, in: bounds ?? canvas,
+                                  gentle: gentle, now: 0, settings: settings,
+                                  phraseGesture: gesture)
+            return visual
+        }
+        func frame(_ state: HeiziVisualState, at time: Double) -> HeiziRenderedLayer {
+            guard let result = state.renderedLayers(at: time).first else {
+                fail("custom curve frame at \(time)")
+            }
+            return result
+        }
+        func close(_ actual: CGFloat, _ expected: Double, _ label: String) {
+            require(abs(Double(actual) - expected) < 1e-8,
+                    "\(label): expected \(expected), got \(actual)")
+        }
+
+        // Each interpolation region has a different length and slope. These
+        // explicit values are not computed by the production curve sampler.
+        let samples: [(Double, Double, Double)] = [
+            (0.0625, 0.35, 0.75), (0.125, 0.5, 1.5),
+            (0.25, 0.8, 1.3), (0.5, 0.5, 0.9),
+            (0.625, 0.35, 0.7), (0.75, 0.55, 0.5),
+            (0.875, 0.75, 1.25), (0.9375, 0.85, 1.625)
+        ]
+        for part in MotionPart.allCases {
+            for effect in MotionEffect.allCases {
+                var layer = MotionLayer(part: part)
+                layer.duration = 1
+                layer.delay = 0.5
+                layer.effect = effect
+                layer.path = curve
+                let legacy = state(layer, part: part)
+                layer.opacityKeyframes = opacity
+                let opacityOnly = state(layer, part: part)
+                layer.opacityKeyframes = nil
+                layer.scaleKeyframes = scale
+                let scaleOnly = state(layer, part: part)
+                layer.opacityKeyframes = opacity
+                let both = state(layer, part: part)
+                require(both.renderedLayers(at: 0.4999).isEmpty
+                        && both.isAnimating(at: 0.4999), "whole-layer delay precedes every channel")
+                let start = frame(both, at: 0.5)
+                close(start.opacity, 0.2, "nonzero first opacity")
+                close(start.scale, 0, "zero first scale")
+                for (t, alpha, size) in samples {
+                    let time = 0.5 + t
+                    let old = frame(legacy, at: time)
+                    let a = frame(opacityOnly, at: time)
+                    let b = frame(scaleOnly, at: time)
+                    let c = frame(both, at: time)
+                    close(a.opacity, alpha, "\(part)/\(effect) opacity-only at \(t)")
+                    close(a.scale, Double(old.scale), "opacity override preserves legacy scale")
+                    close(b.scale, size, "\(part)/\(effect) scale-only at \(t)")
+                    close(b.opacity, Double(old.opacity), "scale override preserves legacy opacity")
+                    close(c.opacity, alpha, "both channels preserve independent opacity")
+                    close(c.scale, size, "both channels preserve independent scale")
+                    close(c.progress, t, "keyframe time is layer-local, not scene-local")
+                    require(c.effect == old.effect && c.displayPhase == old.displayPhase
+                            && c.reveal == old.reveal, "custom channels retain legacy effect/display semantics")
+                }
+                require(both.renderedLayers(at: 1.5).isEmpty,
+                        "nonzero endpoint curves cannot extend layer lifetime")
+                require(!both.isAnimating(at: 1.5), "delayed layer expires exactly once")
+            }
+
+            // Quadratic ease modifies only the path's parameter, never opacity,
+            // scale, progress, or legacy head reveal. Hard-coded Bézier positions
+            // are relative to the unclamped composition anchor.
+            let expected: [(MotionPositionEasing, Double, Double, Double, Double)] = [
+                (.linear, -17, -61.25, 39, -51.25),
+                (.easeIn, -40.0625, -46.953125, 18.9375, -63.203125),
+                (.easeOut, 4.9375, -65.703125, 57.9375, -29.453125),
+                (.easeInOut, -32.25, -52.8125, 51.75, -37.8125),
+            ]
+            for (easing, x1, y1, x2, y2) in expected {
+                var layer = MotionLayer(part: part)
+                layer.duration = 1
+                layer.delay = 0.5
+                layer.effect = .fade
+                layer.path = curve
+                layer.positionEasing = easing
+                layer.opacityKeyframes = opacity
+                layer.scaleKeyframes = scale
+                let visual = state(layer, part: part)
+                guard let anchor = visual.compositions.first?.layers.first?.baseFrame else {
+                    fail("path anchor")
+                }
+                for (t, x, y, alpha, size) in [(0.25, x1, y1, 0.8, 1.3),
+                                               (0.75, x2, y2, 0.55, 0.5)] {
+                    let rendered = frame(visual, at: 0.5 + t)
+                    close(rendered.frame.midX - anchor.midX, x, "\(part)/\(easing) Bézier x at \(t)")
+                    close(rendered.frame.midY - anchor.midY, y, "\(part)/\(easing) Bézier y at \(t)")
+                    close(rendered.progress, t, "easing does not change reported progress")
+                    close(rendered.opacity, alpha, "easing does not warp opacity time")
+                    close(rendered.scale, size, "easing does not warp scale time")
+                }
+            }
+        }
+
+        // Preserve gentle paw attenuation, small base size, and the classic
+        // shortened lifetime even when both curves and easing are active.
+        for effect in MotionEffect.allCases {
+            var layer = MotionLayer(part: .paw)
+            layer.duration = effect == .classic ? 0.62 : 1
+            layer.delay = 0.5
+            layer.size = 38
+            layer.effect = effect
+            layer.opacityKeyframes = opacity
+            layer.scaleKeyframes = scale
+            layer.positionEasing = .easeIn
+            let visual = state(layer, part: .paw, gentle: true)
+            let duration = effect == .classic ? 0.42 : 1.0
+            let half = frame(visual, at: 0.5 + duration * 0.5)
+            let attenuation = effect == .classic ? 0.38 / 0.82 : 0.55
+            close(half.opacity, 0.5 * attenuation, "gentle custom opacity keeps relative attenuation")
+            close(half.scale, 0.9, "gentle uses its actual duration for normalized scale")
+            close(half.frame.width, 26, "gentle base geometry remains 13/19 of configured size")
+            require(visual.renderedLayers(at: 0.5 + duration + 0.0001).isEmpty,
+                    "gentle lifetime matches legacy effect")
+        }
+
+        // Phrase reveal/nod use real progress independently of path easing.
+        for gesture in [PianoPhraseGesture.halfPeek, .nod] {
+            var layer = MotionLayer(part: .head)
+            layer.duration = 1
+            layer.delay = 0.5
+            layer.path = curve
+            layer.effect = .classic
+            let baseline = state(layer, part: .head, gesture: gesture)
+            layer.opacityKeyframes = opacity
+            layer.scaleKeyframes = scale
+            layer.positionEasing = .easeOut
+            let custom = state(layer, part: .head, gesture: gesture)
+            let noGesture = state(layer, part: .head)
+            for t in [0.125, 0.5, 0.875] {
+                let old = frame(baseline, at: 0.5 + t)
+                let new = frame(custom, at: 0.5 + t)
+                require(new.phraseGesture == gesture && new.reveal == old.reveal
+                        && new.displayPhase == old.displayPhase,
+                        "custom head channels preserve phrase reveal and display phase")
+                close(new.progress, t, "phrase progress is not eased")
+                if gesture == .nod {
+                    // Default 60pt head height -> 7.2pt nod amplitude;
+                    // at t=0.5 the full amplitude is reached, not at the
+                    // eased path parameter 0.75.
+                    let plain = frame(noGesture, at: 0.5 + t)
+                    close(new.frame.midY - plain.frame.midY, 7.2 * sin(.pi * t),
+                          "nod geometry uses original phrase time")
+                }
+            }
+        }
+
+        // Boundary: a 200% keyframe must clamp the visible footprint, not
+        // merely its unscaled frame, with large positive path coordinates.
+        for part in MotionPart.allCases {
+            var layer = MotionLayer(part: part)
+            layer.size = part == .paw ? 64 : 96
+            layer.duration = 1
+            layer.path = MotionPath(start: MotionPoint(x: 160, y: 160),
+                                    control: MotionPoint(x: 160, y: 160),
+                                    end: MotionPoint(x: 160, y: 160))
+            layer.scaleKeyframes = [0.0, 0.2, 0.75, 1].map { MotionKeyframe(time: $0, value: 2) }
+            layer.opacityKeyframes = opacity
+            let bounds = CGRect(x: 0, y: 0, width: 320, height: 300)
+            let visual = state(layer, part: part, in: bounds, at: CGPoint(x: 311, y: 275))
+            let rendered = frame(visual, at: 0.5)
+            close(rendered.scale, 2, "200% supported when there is sufficient space")
+            let halfWidth = rendered.frame.width * rendered.scale / 2
+            let halfHeight = rendered.frame.height * rendered.scale / 2
+            let footprint = CGRect(x: rendered.frame.midX - halfWidth,
+                                   y: rendered.frame.midY - halfHeight,
+                                   width: halfWidth * 2, height: halfHeight * 2)
+            require(bounds.contains(footprint), "scaled \(part) remains in the canvas")
+            guard let context = makeRenderContext(width: 320, height: 300) else {
+                fail("custom curve rendering context")
+            }
+            visual.draw(in: context, now: 0.5)
+
+            let narrow = CGRect(x: 0, y: 0, width: 80, height: 300)
+            let constrained = state(layer, part: part, in: narrow, at: CGPoint(x: 40, y: 275))
+            let fitted = frame(constrained, at: 0.5)
+            require(fitted.scale > 0 && fitted.scale < 2,
+                    "200% request is fitted rather than clipped in a narrow canvas")
+            let fittedWidth = fitted.frame.width * fitted.scale
+            let fittedHeight = fitted.frame.height * fitted.scale
+            require(fitted.frame.midX - fittedWidth / 2 >= narrow.minX - 1e-8
+                    && fitted.frame.midX + fittedWidth / 2 <= narrow.maxX + 1e-8
+                    && fitted.frame.midY - fittedHeight / 2 >= narrow.minY - 1e-8
+                    && fitted.frame.midY + fittedHeight / 2 <= narrow.maxY + 1e-8,
+                    "fitted custom scale stays within narrow canvas")
+        }
+
+        // There is no rendered frame at exactly t=1; test the exact last
+        // keyframe and clamping directly as well as the production lifetime.
+        require(MotionKeyframe.value(at: 1, in: opacity) == 0.95
+                && MotionKeyframe.value(at: 1, in: scale) == 2,
+                "endpoints retain exact custom values")
+        require(MotionKeyframe.value(at: -0.1, in: opacity) == 0.2
+                && MotionKeyframe.value(at: 1.1, in: scale) == 2,
+                "finite out-of-range normalized samples clamp to endpoints")
+        for easing in MotionPositionEasing.allCases {
+            require(easing.parameter(at: 0) == 0 && easing.parameter(at: 1) == 1,
+                    "all path easings preserve endpoints")
+        }
     }
 
     private static func testCompositionDelayPathAndEffects() {
@@ -571,6 +927,453 @@ enum HeiziRuntimeTests {
         )
     }
 
+    private static func testPianoPhraseRendering() throws {
+        let canvas = CGRect(x: 0, y: 0, width: 360, height: 260)
+        let caret = CGPoint(x: 180, y: 220)
+        var settings = MotionSettings()
+        var head = MotionLayer(part: .head)
+        head.size = 96
+        head.duration = 2.4
+        head.delay = 0
+        head.path = .stationary
+        head.effect = .classic
+        settings.setLayers([head], for: .head)
+
+        var halfPeek = HeiziVisualState()
+        halfPeek.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 10,
+            settings: settings,
+            phraseGesture: .halfPeek,
+            headEventID: 7
+        )
+        guard let early = halfPeek.renderedLayers(at: 10.01).first,
+              let half = halfPeek.renderedLayers(at: 10.5).first,
+              let retracting = halfPeek.renderedLayers(at: 12.18).first else {
+            fail("half peek should render through its complete phrase")
+        }
+        require(
+            (early.reveal ?? 0) < 0.1,
+            "half peek begins from the edge instead of fading the complete face"
+        )
+        require(
+            abs((half.reveal ?? -1) - 0.5) < 0.001,
+            "half peek settles at exactly half of the head silhouette"
+        )
+        require(
+            (retracting.reveal ?? 1) < 0.5,
+            "half peek visibly retracts instead of disappearing at full opacity"
+        )
+        require(
+            abs(half.displayPhase - 0.70) < 0.001 && half.opacity > 0.99,
+            "half peek uses artwork position rather than transparency"
+        )
+        require(
+            halfPeek.paws.isEmpty && halfPeek.compositions.count == 1,
+            "half peek creates only one head group and no supplemental paw"
+        )
+
+        guard let halfContext = makeRenderContext(width: 360, height: 260) else {
+            fail("half-peek render context should be created")
+        }
+        halfPeek.draw(in: halfContext, now: 10.5)
+        let halfStats = pixelStats(in: halfContext)
+
+        guard let fullContext = makeRenderContext(width: 360, height: 260) else {
+            fail("full-peek render context should be created")
+        }
+        HeiziArtwork.drawPeek(
+            in: fullContext,
+            rect: half.frame,
+            progress: 0.70,
+            opacity: 1,
+            reveal: 1
+        )
+        let fullStats = pixelStats(in: fullContext)
+        let builtInRatio = Double(halfStats.count) / Double(max(1, fullStats.count))
+        require(
+            halfStats.count > 0 && fullStats.count > 0
+                && builtInRatio > 0.20 && builtInRatio < 0.80,
+            "built-in half peek visibly exposes part of the complete face"
+        )
+        require(
+            halfStats.maximumAlpha > 240,
+            "built-in half peek is opaque where the face is exposed"
+        )
+
+        var nod = HeiziVisualState()
+        nod.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 20,
+            settings: settings,
+            phraseGesture: .nod,
+            headEventID: 14
+        )
+        guard let nodStart = nod.renderedLayers(at: 20).first,
+              let nodMiddle = nod.renderedLayers(at: 21.2).first,
+              let nodReturn = nod.renderedLayers(at: 22.3976).first else {
+            fail("nod should render at the start, middle and return phases")
+        }
+        require(
+            nodMiddle.frame.midY > nodStart.frame.midY + 4,
+            "nod has a clearly visible downward movement"
+        )
+        require(
+            abs(nodReturn.frame.midY - nodStart.frame.midY) < 1,
+            "nod returns to its original vertical position"
+        )
+        require(
+            abs((nodMiddle.reveal ?? 0) - 1) < 0.001,
+            "nod keeps the complete face visible"
+        )
+        let nodBounds = scaledBounds(of: nodMiddle)
+        require(
+            canvas.insetBy(dx: -0.05, dy: -0.05).contains(nodBounds),
+            "nod remains inside the screen"
+        )
+        require(
+            nodBounds.maxY < caret.y - 5.9,
+            "nod keeps a clear gap above the caret"
+        )
+
+        let custom = try makePhraseImageTheme()
+        defer {
+            try? FileManager.default.removeItem(at: custom.directory)
+        }
+        var imageHalfPeek = HeiziVisualState()
+        imageHalfPeek.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 20,
+            settings: custom.settings,
+            theme: custom.store,
+            phraseGesture: .halfPeek,
+            headEventID: 107
+        )
+        guard let imageLayer = imageHalfPeek.renderedLayers(at: 20.5).first else {
+            fail("image-theme half peek should render")
+        }
+        require(imageLayer.image != nil, "imported head image reaches the phrase pose")
+        require(
+            abs((imageLayer.reveal ?? -1) - 0.5) < 0.001,
+            "image theme uses the same half reveal"
+        )
+        guard let imageContext = makeRenderContext(width: 360, height: 260) else {
+            fail("image-theme render context should be created")
+        }
+        imageHalfPeek.draw(
+            in: imageContext,
+            now: 20.5,
+            theme: custom.store
+        )
+        let imageStats = pixelStats(in: imageContext, redOnly: true)
+        let expectedHalfWidth = Int((imageLayer.frame.width * 0.5).rounded())
+        require(
+            imageStats.count > 0 && imageStats.maximumAlpha > 250,
+            "image-theme half peek is visible and fully opaque"
+        )
+        require(
+            abs(imageStats.width - expectedHalfWidth) <= 2,
+            "image-theme half peek clips the bitmap to half its visible width"
+        )
+
+        var customSettings = custom.settings
+        var extreme = MotionLayer(part: .head)
+        extreme.id = UUID()
+        extreme.size = 160
+        extreme.duration = 1
+        extreme.delay = 0.4
+        extreme.path = MotionPath(
+            start: MotionPoint(x: 140, y: 160),
+            control: MotionPoint(x: -140, y: 160),
+            end: MotionPoint(x: -140, y: -160)
+        )
+        extreme.effect = .pop
+        customSettings.setLayers([extreme], for: .head)
+        let smallCanvas = CGRect(x: 0, y: 0, width: 220, height: 160)
+        let edgeCaret = CGPoint(x: 210, y: 150)
+        var bounded = HeiziVisualState()
+        bounded.addComposition(
+            for: .head,
+            at: edgeCaret,
+            in: smallCanvas,
+            gentle: false,
+            now: 30,
+            settings: customSettings,
+            phraseGesture: .nod,
+            headEventID: 214
+        )
+        require(
+            bounded.renderedLayers(at: 30.39).isEmpty
+                && bounded.isAnimating(at: 30.39),
+            "phrase pose preserves the configured layer delay"
+        )
+        for offset in [0.1, 0.25, 0.5, 0.75, 0.99] {
+            guard let layer = bounded.renderedLayers(at: 30.4 + offset).first else {
+                fail("bounded phrase layer should render after its delay")
+            }
+            let bounds = scaledBounds(of: layer)
+            require(
+                smallCanvas.insetBy(dx: -0.05, dy: -0.05).contains(bounds),
+                "custom-size phrase path and scale stay inside a small screen"
+            )
+            require(
+                bounds.maxY < edgeCaret.y - 5.9,
+                "custom-size phrase path never covers the caret"
+            )
+        }
+    }
+
+    private static func testPianoPhraseOverlap() {
+        let canvas = CGRect(x: 0, y: 0, width: 360, height: 260)
+        let caret = CGPoint(x: 180, y: 220)
+        var settings = MotionSettings()
+        var head = MotionLayer(part: .head)
+        head.size = 96
+        head.duration = 5
+        head.delay = 0
+        head.path = .stationary
+        head.effect = .classic
+        settings.setLayers([head], for: .head)
+
+        var upgraded = HeiziVisualState()
+        upgraded.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 10,
+            settings: settings,
+            headEventID: 42
+        )
+        upgraded.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 10.25,
+            settings: settings,
+            phraseGesture: .halfPeek,
+            headEventID: 42
+        )
+        require(
+            upgraded.compositions.count == 1,
+            "same-ID ordinary-then-phrase upgrades one head group"
+        )
+        require(
+            upgraded.compositions.first?.bornAt == 10
+                && upgraded.compositions.first?.phraseGesture == .halfPeek,
+            "same-ID upgrade preserves the original bornAt"
+        )
+        guard let upgradedLayer = upgraded.renderedLayers(at: 10.5).first else {
+            fail("upgraded same-ID phrase should keep rendering")
+        }
+        require(
+            abs(upgradedLayer.progress - 0.10) < 0.001,
+            "same-ID upgrade does not replay the phrase timeline"
+        )
+
+        var reverse = HeiziVisualState()
+        reverse.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 20,
+            settings: settings,
+            phraseGesture: .halfPeek,
+            headEventID: 43
+        )
+        reverse.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 20.25,
+            settings: settings,
+            headEventID: 43
+        )
+        reverse.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 20.5,
+            settings: settings,
+            phraseGesture: .nod,
+            headEventID: 43
+        )
+        require(
+            reverse.compositions.count == 1,
+            "same-ID phrase-then-ordinary never adds a second group"
+        )
+        require(
+            reverse.compositions.first?.bornAt == 20
+                && reverse.compositions.first?.phraseGesture == .nod,
+            "same-ID reverse interleaving keeps time and upgrades in place"
+        )
+
+        var interleaved = HeiziVisualState()
+        interleaved.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 30,
+            settings: settings,
+            headEventID: 50
+        )
+        interleaved.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 30.2,
+            settings: settings,
+            phraseGesture: .halfPeek,
+            headEventID: 51
+        )
+        require(
+            interleaved.compositions.count == 1
+                && interleaved.compositions.first?.phraseGesture == .halfPeek,
+            "different-ID phrase replaces an active ordinary head"
+        )
+
+        interleaved.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 30.5,
+            settings: settings,
+            headEventID: 52
+        )
+        require(
+            interleaved.compositions.count == 1,
+            "immediate eighth-note ordinary head does not duplicate the seventh-note phrase"
+        )
+
+        interleaved.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 30.8,
+            settings: settings,
+            phraseGesture: .nod,
+            headEventID: 14
+        )
+        require(
+            interleaved.compositions.count == 1
+                && interleaved.compositions.first?.phraseGesture == .nod
+                && interleaved.compositions.first?.bornAt == 30.8,
+            "fourteenth-note nod replaces an older seventh-note phrase"
+        )
+        require(
+            interleaved.paws.isEmpty,
+            "phrase overlap handling never leaves an extra paw"
+        )
+
+        var crossRound = HeiziVisualState()
+        crossRound.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 34,
+            settings: settings,
+            phraseGesture: .nod,
+            headEventID: 14
+        )
+        crossRound.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 36,
+            settings: settings,
+            phraseGesture: .halfPeek,
+            headEventID: 7
+        )
+        require(
+            crossRound.compositions.count == 1
+                && crossRound.compositions.first?.phraseGesture == .halfPeek
+                && crossRound.compositions.first?.headEventID == 7
+                && crossRound.compositions.first?.bornAt == 36,
+            "a later round's halfPeek replaces an active nod from the previous round"
+        )
+
+        var upgradedWithOtherHeads = HeiziVisualState()
+        upgradedWithOtherHeads.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 45,
+            settings: settings,
+            headEventID: 70
+        )
+        upgradedWithOtherHeads.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 45.1,
+            settings: settings,
+            headEventID: 71
+        )
+        upgradedWithOtherHeads.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 45.2,
+            settings: settings,
+            phraseGesture: .halfPeek,
+            headEventID: 70
+        )
+        require(
+            upgradedWithOtherHeads.compositions.count == 1
+                && upgradedWithOtherHeads.compositions.first?.headEventID == 70
+                && upgradedWithOtherHeads.compositions.first?.bornAt == 45
+                && upgradedWithOtherHeads.compositions.first?.phraseGesture == .halfPeek,
+            "same-ID upgrade removes other ordinary heads without restarting its timeline"
+        )
+
+        var ordinary = HeiziVisualState()
+        ordinary.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 40,
+            settings: settings,
+            headEventID: 60
+        )
+        ordinary.addComposition(
+            for: .head,
+            at: caret,
+            in: canvas,
+            gentle: false,
+            now: 40.1,
+            settings: settings,
+            headEventID: 61
+        )
+        require(
+            ordinary.compositions.count == 2
+                && ordinary.compositions.allSatisfy { $0.phraseGesture == nil },
+            "ordinary mode keeps its original independent composition behavior"
+        )
+    }
+
     private static func testSecureSubtreeTraversal() {
         require(
             secureSubtreeTraversal(isSecure: true, isFocused: false) == .skipSubtree,
@@ -606,10 +1409,175 @@ enum HeiziRuntimeTests {
         require(!cleared.redraw && !cleared.animating, "a cleared screen is not redrawn again")
     }
 
+    private struct PhraseImageTheme {
+        let store: MotionThemeStore
+        let settings: MotionSettings
+        let directory: URL
+    }
+
+    private struct PixelStats {
+        let count: Int
+        let minimumX: Int
+        let maximumX: Int
+        let maximumAlpha: UInt8
+
+        var width: Int {
+            count == 0 ? 0 : maximumX - minimumX + 1
+        }
+    }
+
+    private static func makePhraseImageTheme() throws -> PhraseImageTheme {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cute-power-phrase-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+
+        var settings = MotionSettings()
+        var head = MotionLayer(part: .head)
+        head.size = 96
+        head.duration = 2
+        head.delay = 0
+        head.path = .stationary
+        head.effect = .classic
+        settings.setLayers([head], for: .head)
+
+        let store = MotionThemeStore(directory: directory)
+        try store.update(settings)
+        let sourceURL = directory.appendingPathComponent("phrase-head.png")
+        try writeOpaqueRedPNG(width: 96, height: 60, to: sourceURL)
+        try store.replaceImage(for: head.id, with: sourceURL)
+        return PhraseImageTheme(
+            store: store,
+            settings: settings,
+            directory: directory
+        )
+    }
+
+    private static func writeOpaqueRedPNG(
+        width: Int,
+        height: Int,
+        to url: URL
+    ) throws {
+        var pixels = [UInt8]()
+        pixels.reserveCapacity(width * height * 4)
+        for _ in 0..<(width * height) {
+            pixels.append(contentsOf: [255, 0, 0, 255])
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(
+                    rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+                ),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ),
+              let destination = CGImageDestinationCreateWithURL(
+                url as CFURL,
+                "public.png" as CFString,
+                1,
+                nil
+              ) else {
+            throw TestImageError("create opaque red PNG")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw TestImageError("finalize opaque red PNG")
+        }
+    }
+
+    private static func makeRenderContext(
+        width: Int,
+        height: Int
+    ) -> CGContext? {
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        return context
+    }
+
+    private static func pixelStats(
+        in context: CGContext,
+        redOnly: Bool = false
+    ) -> PixelStats {
+        guard let data = context.data else {
+            fail("render context should expose pixels")
+        }
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = context.bytesPerRow
+        var count = 0
+        var minimumX = Int.max
+        var maximumX = Int.min
+        var maximumAlpha: UInt8 = 0
+        for y in 0..<context.height {
+            for x in 0..<context.width {
+                let offset = y * bytesPerRow + x * 4
+                let red = bytes[offset]
+                let green = bytes[offset + 1]
+                let blue = bytes[offset + 2]
+                let alpha = bytes[offset + 3]
+                let matchesColor = !redOnly
+                    || (red > 200 && green < 20 && blue < 20)
+                guard alpha > 16, matchesColor else { continue }
+                count += 1
+                minimumX = min(minimumX, x)
+                maximumX = max(maximumX, x)
+                maximumAlpha = max(maximumAlpha, alpha)
+            }
+        }
+        return PixelStats(
+            count: count,
+            minimumX: count == 0 ? 0 : minimumX,
+            maximumX: count == 0 ? 0 : maximumX,
+            maximumAlpha: maximumAlpha
+        )
+    }
+
+    private static func scaledBounds(of layer: HeiziRenderedLayer) -> CGRect {
+        CGRect(
+            x: layer.frame.midX - layer.frame.width * layer.scale / 2,
+            y: layer.frame.midY - layer.frame.height * layer.scale / 2,
+            width: layer.frame.width * layer.scale,
+            height: layer.frame.height * layer.scale
+        )
+    }
+
     private static func require(_ condition: @autoclosure () -> Bool, _ message: String) {
         guard condition() else {
-            fputs("heizi-runtime-tests: FAIL: \(message)\n", stderr)
-            exit(1)
+            fail(message)
         }
+    }
+
+    private static func fail(_ message: String) -> Never {
+        fputs("heizi-runtime-tests: FAIL: \(message)\n", stderr)
+        exit(1)
+    }
+}
+
+private struct TestImageError: Error, CustomStringConvertible {
+    let description: String
+
+    init(_ description: String) {
+        self.description = description
     }
 }

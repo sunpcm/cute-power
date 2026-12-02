@@ -23,6 +23,7 @@ export SWIFT_MODULE_CACHE_PATH="$tmp/swift-module-cache"
 swiftc -Onone -swift-version 5 \
   -framework AppKit \
   -o "$tmp/heizi-ime-tests" \
+  ../Sources/Core/PhysicalKeyClassifier.swift \
   ../Sources/UI/HeiziTryWindow.swift \
   "$tmp/main.swift"
 

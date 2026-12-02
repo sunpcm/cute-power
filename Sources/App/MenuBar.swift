@@ -2,6 +2,7 @@ import AppKit
 
 protocol MenuBarActions: AnyObject {
     func toggleEnabled()
+    func togglePianoMelody()
     func openTryWindow()
     func openMotionStudio()
     func requestAccessibilityPermission()
@@ -10,6 +11,7 @@ protocol MenuBarActions: AnyObject {
 
 struct MenuBarState {
     let enabled: Bool
+    let pianoMelodyEnabled: Bool
     let accessibilityGranted: Bool
 }
 
@@ -18,6 +20,7 @@ final class MenuBarController: NSObject {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private var toggleItem: NSMenuItem!
+    private var pianoMelodyItem: NSMenuItem!
     private var accessibilityItem: NSMenuItem!
 
     init(actions: MenuBarActions) {
@@ -113,6 +116,10 @@ final class MenuBarController: NSObject {
         menu.addItem(.separator())
 
         toggleItem = addItem("暂停 cute power", action: #selector(handleToggleEnabled))
+        pianoMelodyItem = addItem(
+            "开启逐键钢琴 · 小星星",
+            action: #selector(handleTogglePianoMelody)
+        )
         addItem("打开试打窗口", action: #selector(handleOpenTryWindow))
         addItem("动效工作台", action: #selector(handleOpenMotionStudio))
         menu.addItem(.separator())
@@ -145,6 +152,10 @@ final class MenuBarController: NSObject {
     func render(_ state: MenuBarState) {
         toggleItem.title = state.enabled ? "暂停 cute power" : "开启 cute power"
         toggleItem.state = state.enabled ? .on : .off
+        pianoMelodyItem.title = state.pianoMelodyEnabled
+            ? "关闭逐键钢琴 · 小星星"
+            : "开启逐键钢琴 · 小星星"
+        pianoMelodyItem.state = state.pianoMelodyEnabled ? .on : .off
         accessibilityItem.state = state.accessibilityGranted ? .on : .off
         refreshIcon(state)
     }
@@ -152,10 +163,22 @@ final class MenuBarController: NSObject {
     private func refreshIcon(_ state: MenuBarState) {
         statusItem.button?.image = NSImage(
             systemSymbolName: state.enabled ? "pawprint.fill" : "pawprint",
-            accessibilityDescription: "cute power"
+            accessibilityDescription: state.pianoMelodyEnabled
+                ? "cute power，逐键钢琴已开启"
+                : "cute power，逐键钢琴已关闭"
         )
+        statusItem.button?.title = state.pianoMelodyEnabled ? " ♪" : ""
 
         var lines = [state.enabled ? "cute power 已开启" : "cute power 已暂停"]
+        if state.pianoMelodyEnabled {
+            lines.append(
+                state.enabled
+                    ? "逐键钢琴已开启"
+                    : "逐键钢琴已开启，总开关暂停时静音"
+            )
+        } else {
+            lines.append("逐键钢琴已关闭")
+        }
         if !state.accessibilityGranted {
             lines.append("全局反馈未授权，可在菜单中主动请求辅助功能")
         }
@@ -164,6 +187,10 @@ final class MenuBarController: NSObject {
 
     @objc private func handleToggleEnabled() {
         actions?.toggleEnabled()
+    }
+
+    @objc private func handleTogglePianoMelody() {
+        actions?.togglePianoMelody()
     }
 
     @objc private func handleOpenTryWindow() {

@@ -72,6 +72,12 @@ struct MotionStudioFeedback: Equatable {
     let message: String
 }
 
+enum MotionStudioSaveState: Equatable {
+    case saved
+    case pending
+    case failed(String)
+}
+
 final class MotionStudioModel: ObservableObject {
     let store: MotionThemeStore
 
@@ -82,6 +88,7 @@ final class MotionStudioModel: ObservableObject {
     @Published var zoom = 1.0
     @Published private(set) var feedback: MotionStudioFeedback?
     @Published private(set) var assetRevision = 0
+    @Published private(set) var saveState: MotionStudioSaveState = .saved
 
     private var selectedLayerIDs: [MotionPart: UUID] = [:]
     private var pendingSettings: MotionSettings?
@@ -145,6 +152,19 @@ final class MotionStudioModel: ObservableObject {
 
     var canDeleteLayer: Bool {
         layers.count > 1 && selectedLayer != nil
+    }
+
+    var hasUnsavedChanges: Bool {
+        pendingSettings != nil
+    }
+
+    var canRestorePreviousTheme: Bool {
+        store.canRestorePreviousTheme
+    }
+
+    var saveFailureMessage: String? {
+        guard case .failed(let message) = saveState else { return nil }
+        return message
     }
 
     @discardableResult
@@ -220,34 +240,77 @@ final class MotionStudioModel: ObservableObject {
         apply(next)
     }
 
+    func updateAppearanceProbability(id: UUID, probability: Double) {
+        updateLayer(id: id) {
+            $0.appearanceProbability = (clamped(probability, to: 0...1) * 100).rounded() / 100
+        }
+    }
+
+    func updateFadeDuration(id: UUID, segment: MotionStudioFadeSegment, seconds: Double) {
+        updateLayer(id: id) { layer in
+            let maximum = segment.maximumSeconds(for: layer)
+            let bounded = clamped(seconds, to: 0...maximum)
+            layer[keyPath: segment.fraction] = min(
+                max(0, 1 - layer[keyPath: segment.otherFraction]),
+                bounded / layer.duration
+            )
+        }
+    }
+
     @discardableResult
     func commitPendingSettings(showSuccess: Bool = false) -> Bool {
         pendingSave?.cancel()
         pendingSave = nil
 
         guard let pendingSettings else { return true }
-        self.pendingSettings = nil
+        let wasFailed: Bool
+        if case .failed = saveState {
+            wasFailed = true
+        } else {
+            wasFailed = false
+        }
 
         do {
             try store.update(pendingSettings)
+            self.pendingSettings = nil
             settings = store.settings
             synchronizeSelection()
-            if showSuccess {
+            saveState = .saved
+            if showSuccess || wasFailed {
                 feedback = MotionStudioFeedback(
                     kind: .success,
-                    message: "图层与运动参数已保存。"
+                    message: "草稿已重新保存，当前主题与预览均已更新。"
                 )
             }
             return true
         } catch {
-            settings = store.settings
-            synchronizeSelection()
+            let message = error.localizedDescription
+            saveState = .failed(message)
             feedback = MotionStudioFeedback(
                 kind: .error,
-                message: "保存失败，已恢复上次可用设置。\n\(error.localizedDescription)"
+                message: "保存失败，草稿仍保留在当前工作台。请检查磁盘空间或访问权限后重试。\n\(message)"
             )
             return false
         }
+    }
+
+    @discardableResult
+    func retryPendingSettings() -> Bool {
+        guard hasUnsavedChanges else { return true }
+        return commitPendingSettings(showSuccess: true)
+    }
+
+    func discardPendingSettings() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        pendingSettings = nil
+        settings = store.settings
+        synchronizeSelection()
+        saveState = .saved
+        feedback = MotionStudioFeedback(
+            kind: .info,
+            message: "已放弃未保存的草稿，主题保持上次成功保存的状态。"
+        )
     }
 
     func dismissFeedback() {
@@ -255,20 +318,45 @@ final class MotionStudioModel: ObservableObject {
     }
 
     func replaceImage(for layerID: UUID, with url: URL) {
-        guard commitPendingSettings() else { return }
+        replaceLayerImage(for: layerID) { url }
+    }
+
+    @discardableResult
+    func useBuiltInAsset(
+        _ asset: BuiltInMotionAsset,
+        for layerID: UUID,
+        in bundle: Bundle = .main
+    ) -> Bool {
+        replaceLayerImage(for: layerID, assetTitle: asset.title) {
+            try asset.url(in: bundle)
+        }
+    }
+
+    @discardableResult
+    private func replaceLayerImage(
+        for layerID: UUID,
+        assetTitle: String? = nil,
+        resolveURL: () throws -> URL
+    ) -> Bool {
+        guard commitPendingSettings() else { return false }
         let layerLabel = layerTitle(for: layerID)
         do {
-            try store.replaceImage(for: layerID, with: url)
+            try store.replaceImage(for: layerID, with: resolveURL())
             assetRevision += 1
             feedback = MotionStudioFeedback(
                 kind: .success,
-                message: "\(layerLabel)的图片已替换并自动保存。"
+                message: assetTitle.map { "\(layerLabel)已使用内置素材“\($0)”并自动保存。" }
+                    ?? "\(layerLabel)的图片已替换并自动保存。"
             )
+            return true
         } catch {
             feedback = MotionStudioFeedback(
                 kind: .error,
-                message: "无法替换\(layerLabel)图片。请选择静态 PNG 或 JPEG。\n\(error.localizedDescription)"
+                message: (assetTitle.map { "无法为\(layerLabel)使用内置素材“\($0)”。" }
+                    ?? "无法替换\(layerLabel)图片。请选择静态 PNG 或 JPEG。")
+                    + "\n\(error.localizedDescription)"
             )
+            return false
         }
     }
 
@@ -307,22 +395,70 @@ final class MotionStudioModel: ObservableObject {
     }
 
     func importTheme(from url: URL) {
-        guard commitPendingSettings() else { return }
+        importThemeDocument { url }
+    }
+
+    @discardableResult
+    func applyBuiltInTheme(
+        _ theme: BuiltInMotionTheme,
+        in bundle: Bundle = .main
+    ) -> Bool {
+        importThemeDocument(title: theme.title, previewPart: theme.previewPart) {
+            try theme.url(in: bundle)
+        }
+    }
+
+    @discardableResult
+    private func importThemeDocument(
+        title: String? = nil,
+        previewPart: MotionPart? = nil,
+        resolveURL: () throws -> URL
+    ) -> Bool {
+        // Save the draft first so the store's one-shot snapshot includes it.
+        guard commitPendingSettings() else { return false }
         do {
+            let url = try resolveURL()
             try store.importTheme(from: url)
             settings = store.settings
+            if let previewPart { selectedPart = previewPart }
             synchronizeSelection()
             assetRevision += 1
+            saveState = .saved
             feedback = MotionStudioFeedback(
                 kind: .success,
-                message: "已导入“\(url.deletingPathExtension().lastPathComponent)”。"
+                message: title.map { "已应用内置主题“\($0)”。可恢复上一个主题一次。" }
+                    ?? "已导入“\(url.deletingPathExtension().lastPathComponent)”。"
             )
+            return true
         } catch {
             settings = store.settings
             synchronizeSelection()
             feedback = MotionStudioFeedback(
                 kind: .error,
-                message: "导入失败，当前主题保持不变。\n\(error.localizedDescription)"
+                message: (title.map { "无法应用内置主题“\($0)”，当前主题保持不变。" }
+                    ?? "导入失败，当前主题保持不变。")
+                    + "\n\(error.localizedDescription)"
+            )
+            return false
+        }
+    }
+
+    func restorePreviousTheme() {
+        guard commitPendingSettings() else { return }
+        do {
+            try store.restorePreviousTheme()
+            settings = store.settings
+            synchronizeSelection()
+            assetRevision += 1
+            saveState = .saved
+            feedback = MotionStudioFeedback(
+                kind: .success,
+                message: "已恢复上一个主题。上一主题快照已用完，如需再次切换请重新导入。"
+            )
+        } catch {
+            feedback = MotionStudioFeedback(
+                kind: .error,
+                message: "恢复上一个主题失败，当前主题和草稿保持不变。\n\(error.localizedDescription)"
             )
         }
     }
@@ -338,6 +474,7 @@ final class MotionStudioModel: ObservableObject {
     private func apply(_ next: MotionSettings) {
         settings = next
         pendingSettings = next
+        saveState = .pending
         pendingSave?.cancel()
 
         let work = DispatchWorkItem { [weak self] in
@@ -382,6 +519,9 @@ final class MotionStudioModel: ObservableObject {
         layer.size = clamped(layer.size, to: sizeRange)
         layer.duration = clamped(layer.duration, to: durationRange)
         layer.delay = clamped(layer.delay, to: MotionLayer.delayRange)
+        layer.appearanceProbability = clamped(layer.appearanceProbability, to: 0...1)
+        layer.fadeInFraction = clamped(layer.fadeInFraction, to: 0...1)
+        layer.fadeOutFraction = clamped(layer.fadeOutFraction, to: 0...(1 - layer.fadeInFraction))
         layer.path = MotionPath(
             start: clamped(layer.path.start),
             control: clamped(layer.path.control),
@@ -460,6 +600,43 @@ extension MotionEffect {
     }
 }
 
+func motionStudioProbabilityText(_ probability: Double) -> String {
+    if probability > 0 && probability < 0.01 { return "<1%" }
+    if probability < 1 && probability > 0.99 { return ">99%" }
+    let percentage = probability * 100
+    if abs(percentage - percentage.rounded()) < 1e-9 {
+        return String(format: "%.0f%%", percentage)
+    }
+    return String(format: "%.1f%%", percentage)
+}
+
+enum MotionStudioFadeSegment {
+    case fadeIn
+    case fadeOut
+
+    var fraction: WritableKeyPath<MotionLayer, Double> {
+        switch self {
+        case .fadeIn: return \.fadeInFraction
+        case .fadeOut: return \.fadeOutFraction
+        }
+    }
+
+    var otherFraction: WritableKeyPath<MotionLayer, Double> {
+        switch self {
+        case .fadeIn: return \.fadeOutFraction
+        case .fadeOut: return \.fadeInFraction
+        }
+    }
+
+    func seconds(for layer: MotionLayer) -> Double {
+        layer[keyPath: fraction] * layer.duration
+    }
+
+    func maximumSeconds(for layer: MotionLayer) -> Double {
+        max(0, 1 - layer[keyPath: otherFraction]) * layer.duration
+    }
+}
+
 final class MotionStudioPlaybackController: ObservableObject {
     @Published private(set) var progress = 0.22
     @Published private(set) var isPlaying = false
@@ -468,6 +645,23 @@ final class MotionStudioPlaybackController: ObservableObject {
     weak var renderer: MotionStudioCanvasNSView?
     private var timer: Timer?
     private var previousTick: TimeInterval?
+    private var probabilitySamples: [UUID: Double] = [:]
+    private let sampleProbability: () -> Double
+
+    init(sampleProbability: @escaping () -> Double = { Double.random(in: 0..<1) }) {
+        self.sampleProbability = sampleProbability
+    }
+
+    func probabilityRoll(for layerID: UUID) -> Double {
+        if let sample = probabilitySamples[layerID] { return sample }
+        let sample = sampleProbability()
+        probabilitySamples[layerID] = sample
+        return sample
+    }
+
+    private func beginCycle() {
+        probabilitySamples.removeAll(keepingCapacity: true)
+    }
 
     deinit {
         stopClock()
@@ -475,6 +669,9 @@ final class MotionStudioPlaybackController: ObservableObject {
 
     func attach(_ renderer: MotionStudioCanvasNSView) {
         self.renderer = renderer
+        renderer.probabilityRoll = { [weak self] id in
+            self?.probabilityRoll(for: id) ?? 0
+        }
         render()
     }
 
@@ -500,6 +697,7 @@ final class MotionStudioPlaybackController: ObservableObject {
     func replay(duration: Double) {
         stopTimer()
         self.duration = max(duration, 0.001)
+        beginCycle()
         progress = 0
         isPlaying = true
         render()
@@ -514,6 +712,7 @@ final class MotionStudioPlaybackController: ObservableObject {
 
         self.duration = max(duration, 0.001)
         if progress >= 1 {
+            beginCycle()
             progress = 0
         }
         isPlaying = true
@@ -561,8 +760,14 @@ final class MotionStudioPlaybackController: ObservableObject {
         }
         self.previousTick = now
 
-        progress = (progress + max(0, now - previousTick) / duration)
-            .truncatingRemainder(dividingBy: 1)
+        advance(by: max(0, now - previousTick))
+    }
+
+    func advance(by elapsed: TimeInterval) {
+        guard isPlaying else { return }
+        let next = progress + max(0, elapsed) / duration
+        if next >= 1 { beginCycle() }
+        progress = next.truncatingRemainder(dividingBy: 1)
         render()
     }
 
@@ -579,6 +784,7 @@ final class MotionStudioCanvasNSView: NSView {
     var canvasBackground: MotionStudioCanvasBackground = .paper
 
     private var progress = 0.22
+    var probabilityRoll: (UUID) -> Double = { _ in 0 }
 
     override var isFlipped: Bool { true }
 
@@ -637,12 +843,17 @@ final class MotionStudioCanvasNSView: NSView {
         makeVisualState(in: logicalBounds).draw(in: context, now: 0, theme: store)
     }
 
-    private func makeVisualState(in canvas: CGRect) -> HeiziVisualState {
+    func makeVisualState(in canvas: CGRect) -> HeiziVisualState {
         let caret = CGPoint(
             x: canvas.width * 0.53,
             y: canvas.height * 0.62
         )
         let sceneDuration = max(settings.sceneDuration(for: selectedPart), 0.001)
+        // Sample even currently guaranteed or excluded layers so changing a
+        // threshold during the cycle uses the original roll.
+        for layer in settings.layers(for: selectedPart) {
+            _ = probabilityRoll(layer.id)
+        }
         var state = HeiziVisualState()
         state.addComposition(
             for: selectedPart,
@@ -651,7 +862,8 @@ final class MotionStudioCanvasNSView: NSView {
             gentle: false,
             now: -sceneDuration * progress,
             settings: settings,
-            theme: store
+            theme: store,
+            probabilityRoll: probabilityRoll
         )
         return state
     }

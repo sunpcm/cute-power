@@ -2,13 +2,26 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-final class MotionStudioWindow: NSObject, NSWindowDelegate {
-    private let model: MotionStudioModel
-    private let playback = MotionStudioPlaybackController()
-    private var window: NSWindow?
+enum MotionStudioUnsavedChangesChoice {
+    case retry
+    case discard
+    case keepEditing
+}
 
-    init(store: MotionThemeStore, onTryTyping: @escaping () -> Void) {
+final class MotionStudioWindow: NSObject, NSWindowDelegate {
+    let model: MotionStudioModel
+    private let playback = MotionStudioPlaybackController()
+    private(set) var window: NSWindow?
+    private let unsavedChangesPrompt: (String) -> MotionStudioUnsavedChangesChoice
+
+    init(
+        store: MotionThemeStore,
+        onTryTyping: @escaping () -> Void,
+        unsavedChangesPrompt: @escaping (String) -> MotionStudioUnsavedChangesChoice =
+            MotionStudioWindow.presentUnsavedChangesPrompt
+    ) {
         self.model = MotionStudioModel(store: store)
+        self.unsavedChangesPrompt = unsavedChangesPrompt
         super.init()
         self.tryTypingAction = onTryTyping
     }
@@ -37,13 +50,59 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
         return model.commitPendingSettings()
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
+    @discardableResult
+    func prepareForClosing() -> Bool {
         commitPendingEdits()
-        return true
+        guard model.hasUnsavedChanges else { return true }
+
+        while true {
+            let details = model.saveFailureMessage
+                ?? "主题保存尚未完成，当前草稿仍保留在工作台。"
+            switch unsavedChangesPrompt(details) {
+            case .retry:
+                if model.retryPendingSettings() {
+                    return true
+                }
+            case .discard:
+                model.discardPendingSettings()
+                return true
+            case .keepEditing:
+                return false
+            }
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        prepareForClosing()
     }
 
     func windowWillClose(_ notification: Notification) {
         playback.stopClock()
+    }
+
+    private static func presentUnsavedChangesPrompt(
+        _ details: String
+    ) -> MotionStudioUnsavedChangesChoice {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "主题草稿尚未保存"
+        alert.informativeText = """
+        \(details)
+
+        可以修复磁盘或权限问题后重试。选择“放弃未保存编辑”会明确丢弃当前草稿；选择“返回编辑”则保留草稿并继续工作。
+        """
+        alert.addButton(withTitle: "重试保存")
+        alert.addButton(withTitle: "放弃未保存编辑")
+        alert.addButton(withTitle: "返回编辑")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .retry
+        case .alertSecondButtonReturn:
+            return .discard
+        default:
+            return .keepEditing
+        }
     }
 
     private func makeWindowIfNeeded() -> NSWindow {
@@ -89,6 +148,9 @@ private struct MotionStudioRootView: View {
     let onTryTyping: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showsBuiltInThemes = false
+    @State private var activeEditorSection: LayerEditorSection = .path
+    @State private var timeUnit: MotionStudioTimeUnit = .seconds
 
     private var theme: MotionStudioTheme {
         MotionStudioTheme(colorScheme: colorScheme)
@@ -105,6 +167,13 @@ private struct MotionStudioRootView: View {
         }
         .background(theme.paper)
         .frame(minWidth: 960, minHeight: 640)
+        .sheet(isPresented: $showsBuiltInThemes) {
+            BuiltInMotionThemePicker(model: model) { selectedTheme in
+                guard model.applyBuiltInTheme(selectedTheme) else { return false }
+                playback.select(duration: model.selectedDuration)
+                return true
+            }
+        }
         .onAppear {
             playback.select(duration: model.selectedDuration)
         }
@@ -132,9 +201,22 @@ private struct MotionStudioRootView: View {
                         .foregroundColor(theme.secondaryInk)
                 }
                 Spacer()
-                Label("自动保存", systemImage: "checkmark.circle")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(theme.secondaryInk)
+                Button {
+                    finishMotionStudioFieldEditing()
+                    playback.pause()
+                    showsBuiltInThemes = true
+                } label: {
+                    Label("内置主题", systemImage: "square.grid.2x2")
+                }
+                .buttonStyle(StudioButtonStyle(
+                    fill: theme.amber,
+                    foreground: theme.ink,
+                    border: theme.amber,
+                    prominent: true
+                ))
+                .accessibilityLabel("内置主题")
+                .help("独立浏览和实播预览，应用前不会替换当前主题")
+                saveStatusIndicator
             }
 
             HStack(spacing: 10) {
@@ -165,7 +247,7 @@ private struct MotionStudioRootView: View {
                         systemImage: model.selectedPart.studioSymbol
                     )
                     Text("·")
-                    Text(String(format: "%.2f s", model.selectedDuration))
+                    Text(timeUnit.summary(model.selectedDuration))
                 }
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(theme.secondaryInk)
@@ -197,6 +279,7 @@ private struct MotionStudioRootView: View {
                 part: model.selectedPart,
                 duration: model.selectedDuration,
                 layerCount: model.layers.count,
+                timeUnit: timeUnit,
                 onToggle: {
                     playback.toggle(duration: model.selectedDuration)
                 },
@@ -227,9 +310,11 @@ private struct MotionStudioRootView: View {
                             store: store,
                             revision: model.assetRevision,
                             playback: playback,
-                            theme: theme
+                            theme: theme,
+                            activeSection: $activeEditorSection,
+                            timeUnit: $timeUnit
                         )
-                        .id(layer.id)
+                        .id("\(model.selectedPart)-\(layer.id)")
                     }
 
                     themeCard
@@ -286,7 +371,7 @@ private struct MotionStudioRootView: View {
                 )
                 sceneMetric(
                     title: "整组时长",
-                    value: String(format: "%.2f s", model.selectedDuration)
+                    value: timeUnit.summary(model.selectedDuration)
                 )
             }
         }
@@ -324,6 +409,7 @@ private struct MotionStudioRootView: View {
                 Spacer()
 
                 Button {
+                    finishMotionStudioFieldEditing()
                     playback.pause()
                     if model.addLayer() {
                         playback.select(duration: model.selectedDuration)
@@ -337,6 +423,7 @@ private struct MotionStudioRootView: View {
                 .accessibilityLabel("添加图层")
 
                 Button {
+                    finishMotionStudioFieldEditing()
                     playback.pause()
                     if model.deleteSelectedLayer() {
                         playback.select(duration: model.selectedDuration)
@@ -360,14 +447,16 @@ private struct MotionStudioRootView: View {
                         imageName: model.imageName(for: layer.id),
                         isSelected: model.selectedLayer?.id == layer.id,
                         theme: theme,
+                        timeUnit: timeUnit,
                         onSelect: {
+                            finishMotionStudioFieldEditing()
                             model.select(layerID: layer.id)
                         }
                     )
                 }
             }
 
-            Text("选择图层后，在下方分别调整图片、动效与二次 Bézier 路径。")
+            Text("选择图层后，在下方调整图片、动效和运动路径。")
                 .font(.system(size: 9))
                 .foregroundColor(theme.secondaryInk)
         }
@@ -396,6 +485,16 @@ private struct MotionStudioRootView: View {
                 .font(.system(size: 9))
                 .foregroundColor(theme.secondaryInk)
 
+            Text(
+                model.canRestorePreviousTheme
+                    ? "可恢复导入或应用内置主题前的上一个主题，恢复一次后该快照即用完。"
+                    : "导入或应用内置主题后，可在这里恢复一次上一个主题。"
+            )
+            .font(.system(size: 9))
+            .foregroundColor(
+                model.canRestorePreviousTheme ? theme.amber : theme.secondaryInk
+            )
+
             HStack(spacing: 7) {
                 Button {
                     importTheme()
@@ -410,6 +509,7 @@ private struct MotionStudioRootView: View {
                         border: theme.border
                     )
                 )
+                .accessibilityLabel("导入主题")
 
                 Button {
                     exportTheme()
@@ -424,7 +524,22 @@ private struct MotionStudioRootView: View {
                         border: theme.amber.opacity(0.45)
                     )
                 )
+                .accessibilityLabel("导出主题")
             }
+
+            Button(action: restorePreviousTheme) {
+                Label("恢复上一个主题", systemImage: "arrow.uturn.backward")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(CompactButtonStyle(theme: theme))
+            .disabled(!model.canRestorePreviousTheme)
+            .help(
+                model.canRestorePreviousTheme
+                    ? "恢复切换主题前的设置与图片，此快照只能使用一次"
+                    : "导入或应用内置主题后才能恢复上一个主题"
+            )
+            .accessibilityLabel("恢复上一个主题")
+            .accessibilityHint("恢复切换主题前保存的主题和图片，操作成功后不能再次撤销")
         }
         .padding(11)
         .background(theme.card)
@@ -441,7 +556,7 @@ private struct MotionStudioRootView: View {
                 Text(model.selectedPart.studioTitle)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(theme.ink)
-                Text("更改会写入本机主题")
+                Text(actionStatusText)
                     .font(.system(size: 9))
                     .foregroundColor(theme.secondaryInk)
             }
@@ -464,6 +579,42 @@ private struct MotionStudioRootView: View {
         .padding(.vertical, 12)
     }
 
+    @ViewBuilder
+    private var saveStatusIndicator: some View {
+        switch model.saveState {
+        case .saved:
+            Label("已保存", systemImage: "checkmark.circle.fill")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(theme.secondaryInk)
+                .accessibilityLabel("主题已保存")
+        case .pending:
+            Label("等待保存", systemImage: "clock")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(theme.amber)
+                .accessibilityLabel("主题草稿等待自动保存")
+        case .failed:
+            Button(action: retryPendingSave) {
+                Label("保存失败，重试", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(theme.warning)
+            }
+            .buttonStyle(.plain)
+            .help("草稿仍在工作台中，点击重试保存")
+            .accessibilityHint("保留当前草稿并再次写入本机主题")
+        }
+    }
+
+    private var actionStatusText: String {
+        switch model.saveState {
+        case .saved:
+            return "所有更改已写入本机主题"
+        case .pending:
+            return "更改等待自动保存"
+        case .failed:
+            return "草稿未保存，仍在工作台中"
+        }
+    }
+
     private func feedbackCard(_ feedback: MotionStudioFeedback) -> some View {
         let color: Color
         let symbol: String
@@ -479,21 +630,31 @@ private struct MotionStudioRootView: View {
             symbol = "exclamationmark.triangle.fill"
         }
 
-        return HStack(alignment: .top, spacing: 7) {
-            Image(systemName: symbol)
-                .foregroundColor(color)
-                .accessibilityHidden(true)
-            Text(feedback.message)
-                .font(.system(size: 10))
-                .foregroundColor(theme.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-            Spacer(minLength: 2)
-            Button(action: model.dismissFeedback) {
-                Image(systemName: "xmark")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: symbol)
+                    .foregroundColor(color)
+                    .accessibilityHidden(true)
+                Text(feedback.message)
+                    .font(.system(size: 10))
+                    .foregroundColor(theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                Spacer(minLength: 2)
+                Button(action: model.dismissFeedback) {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭提示")
+
+            if feedback.kind == .error, model.hasUnsavedChanges {
+                Button(action: retryPendingSave) {
+                    Label("重试保存草稿", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(CompactButtonStyle(theme: theme, emphasized: true))
+                .accessibilityHint("保留当前草稿并再次尝试写入本机主题")
+            }
         }
         .padding(10)
         .background(color.opacity(colorScheme == .dark ? 0.14 : 0.10))
@@ -502,13 +663,14 @@ private struct MotionStudioRootView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(color.opacity(0.34), lineWidth: 1)
         )
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private var partSelection: Binding<MotionPart> {
         Binding(
             get: { model.selectedPart },
             set: { part in
+                finishMotionStudioFieldEditing()
                 playback.pause()
                 if model.select(part: part) {
                     playback.select(duration: model.selectedDuration)
@@ -518,16 +680,33 @@ private struct MotionStudioRootView: View {
     }
 
     private func openTryTyping() {
+        finishMotionStudioFieldEditing()
         playback.pause()
         guard model.commitPendingSettings() else { return }
         onTryTyping()
     }
 
+    private func retryPendingSave() {
+        finishMotionStudioFieldEditing()
+        playback.pause()
+        if model.retryPendingSettings() {
+            playback.select(duration: model.selectedDuration)
+        }
+    }
+
+    private func restorePreviousTheme() {
+        finishMotionStudioFieldEditing()
+        playback.pause()
+        model.restorePreviousTheme()
+        playback.select(duration: model.selectedDuration)
+    }
+
     private func importTheme() {
+        finishMotionStudioFieldEditing()
         playback.pause()
         let panel = NSOpenPanel()
         panel.title = "导入 cute power 主题"
-        panel.message = "导入会替换分组、图层、路径和全部独立图片。"
+        panel.message = "导入会替换当前主题，并为导入前的主题保留一次恢复机会。"
         panel.prompt = "导入"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -542,6 +721,7 @@ private struct MotionStudioRootView: View {
     }
 
     private func exportTheme() {
+        finishMotionStudioFieldEditing()
         playback.pause()
         guard model.commitPendingSettings() else { return }
 
@@ -549,9 +729,9 @@ private struct MotionStudioRootView: View {
         panel.title = "导出 cute power 主题"
         panel.message = "全部图层的自定义图片会随主题一起导出。"
         panel.prompt = "导出"
-        panel.nameFieldStringValue = "cute-power.cutepower"
         panel.canCreateDirectories = true
         panel.allowedContentTypes = [UTType(filenameExtension: "cutepower") ?? .data]
+        panel.nameFieldStringValue = "cute-power"
 
         present(panel) { response in
             guard response == .OK, let url = panel.url else { return }
@@ -590,6 +770,7 @@ private struct LayerRow: View {
     let imageName: String?
     let isSelected: Bool
     let theme: MotionStudioTheme
+    let timeUnit: MotionStudioTimeUnit
     let onSelect: () -> Void
 
     var body: some View {
@@ -621,13 +802,8 @@ private struct LayerRow: View {
                         }
                     }
                     Text(
-                        imageName
-                            ?? String(
-                                format: "%.0f pt · %.2f s · 延迟 %.2f s",
-                                layer.size,
-                                layer.duration,
-                                layer.delay
-                            )
+                        imageName ?? "\(String(format: "%.0f", layer.size)) pt · "
+                            + "\(timeUnit.summary(layer.duration)) · 延迟 \(timeUnit.summary(layer.delay))"
                     )
                     .font(.system(size: 8, weight: .medium, design: .monospaced))
                     .foregroundColor(theme.secondaryInk)
@@ -653,9 +829,9 @@ private struct LayerRow: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(
-            "第 \(number) 层，\(layer.effect.studioTitle)，\(image == nil ? "内置图片" : "自定义图片")"
-        )
+        .accessibilityLabel("第 \(number) 层")
+        .accessibilityValue("\(layer.effect.studioTitle)，\(image == nil ? "内置图片" : "自定义图片")")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -689,7 +865,14 @@ private struct LayerEditorCard: View {
     let theme: MotionStudioTheme
 
     @State private var isDropTarget = false
-    @State private var activeSection: LayerEditorSection = .path
+    @Binding var activeSection: LayerEditorSection
+    @Binding var timeUnit: MotionStudioTimeUnit
+
+    // Bindings from a disappearing field must not target a newly selected group/layer.
+    private var currentLayer: MotionLayer? {
+        guard model.selectedPart == part, model.selectedLayer?.id == layer.id else { return nil }
+        return model.selectedLayer
+    }
 
     private var image: CGImage? {
         _ = revision
@@ -721,12 +904,18 @@ private struct LayerEditorCard: View {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundColor(theme.amber)
                 Spacer()
-                Text(String(format: "延迟 %.2f s", layer.delay))
+                Text("延迟 \(timeUnit.summary(layer.delay))")
                     .font(.system(size: 8, weight: .medium, design: .monospaced))
                     .foregroundColor(theme.secondaryInk)
             }
 
-            Picker("当前层编辑", selection: $activeSection) {
+            Picker("当前层编辑", selection: Binding(
+                get: { activeSection },
+                set: { section in
+                    finishMotionStudioFieldEditing()
+                    activeSection = section
+                }
+            )) {
                 ForEach(LayerEditorSection.allCases, id: \.self) { section in
                     Label(section.title, systemImage: section.symbol)
                         .tag(section)
@@ -741,6 +930,7 @@ private struct LayerEditorCard: View {
             } else {
                 MotionStudioPathEditor(
                     path: pathBinding,
+                    positionEasing: positionEasingBinding,
                     theme: theme,
                     onEditingChanged: { editing in
                         if editing {
@@ -755,7 +945,7 @@ private struct LayerEditorCard: View {
                     .font(.system(size: 8))
                     .foregroundColor(theme.secondaryInk)
                 Spacer()
-                Text(String(format: "%.2f s", model.selectedDuration))
+                Text(timeUnit.summary(model.selectedDuration))
                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     .foregroundColor(theme.amber)
             }
@@ -813,14 +1003,34 @@ private struct LayerEditorCard: View {
                     Label("替换当前层", systemImage: "photo")
                 }
                 .buttonStyle(CompactButtonStyle(theme: theme, emphasized: true))
+                .accessibilityLabel("替换当前层图片")
 
                 Button {
+                    finishMotionStudioFieldEditing()
+                    playback.pause()
                     model.restoreImage(for: layer.id)
                 } label: {
                     Label("恢复", systemImage: "arrow.uturn.backward")
                 }
                 .buttonStyle(CompactButtonStyle(theme: theme))
                 .disabled(image == nil)
+                .accessibilityLabel("恢复默认素材")
+
+                Menu {
+                    ForEach(BuiltInMotionAsset.allCases) { asset in
+                        Button(asset.title) {
+                            finishMotionStudioFieldEditing()
+                            playback.pause()
+                            _ = model.useBuiltInAsset(asset, for: layer.id)
+                        }
+                        .accessibilityLabel(asset.title)
+                    }
+                } label: {
+                    Label("选择素材", systemImage: "photo.on.rectangle")
+                }
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("选择素材")
+                .help("将内置素材应用于当前图层，可独立导出")
             }
 
             Divider()
@@ -854,70 +1064,173 @@ private struct LayerEditorCard: View {
                 rangeText: part == .paw ? "8–64 pt" : "40–160 pt",
                 value: metricBinding(\.size),
                 range: sizeRange,
-                theme: theme
+                theme: theme,
+                unit: "pt"
+            )
+
+            HStack {
+                Text("时间单位")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(theme.ink)
+                Spacer()
+                Picker("时间单位", selection: Binding(
+                    get: { timeUnit },
+                    set: { unit in
+                        finishMotionStudioFieldEditing()
+                        timeUnit = unit
+                    }
+                )) {
+                    Text("秒 (s)").tag(MotionStudioTimeUnit.seconds)
+                    Text("毫秒 (ms)").tag(MotionStudioTimeUnit.milliseconds)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 164)
+                .accessibilityLabel("时长与延迟单位")
+            }
+
+            timeMetricRow(
+                "单层时长", seconds: layer.duration,
+                value: metricBinding(\.duration), range: durationRange
             )
 
             LayerMetricRow(
-                title: "单层时长",
-                valueText: String(format: "%.2f s", layer.duration),
-                rangeText: part == .paw ? "0.2–2.0 s" : "0.6–5.0 s",
-                value: metricBinding(\.duration),
-                range: durationRange,
-                theme: theme
+                title: "出现概率",
+                valueText: motionStudioProbabilityText(layer.appearanceProbability),
+                rangeText: "0–100%",
+                value: Binding(
+                    get: {
+                        currentLayer?.appearanceProbability ?? layer.appearanceProbability
+                    },
+                    set: { probability in
+                        guard currentLayer != nil else { return }
+                        playback.pause()
+                        model.updateAppearanceProbability(id: layer.id, probability: probability)
+                    }
+                ),
+                range: 0...1,
+                theme: theme,
+                unit: "%",
+                displayScale: 100,
+                step: 0.01
             )
 
-            LayerMetricRow(
-                title: "延迟出现",
-                valueText: String(format: "%.2f s", layer.delay),
-                rangeText: "0.0–2.0 s",
-                value: metricBinding(\.delay),
-                range: MotionLayer.delayRange,
-                theme: theme
+            if layer.effect == .fade {
+                if layer.opacityKeyframes != nil {
+                    Text("自定义透明度生效时，原淡入淡出设置保留但不生效。")
+                        .font(.system(size: 9))
+                        .foregroundColor(theme.secondaryInk)
+                }
+                fadeRow("淡入时长", segment: .fadeIn)
+                    .disabled(layer.opacityKeyframes != nil)
+                fadeRow("淡出时长", segment: .fadeOut)
+                    .disabled(layer.opacityKeyframes != nil)
+            }
+
+            timeMetricRow(
+                "延迟出现", seconds: layer.delay,
+                value: metricBinding(\.delay), range: MotionLayer.delayRange
+            )
+
+            Divider().background(theme.border)
+
+            if layer.opacityKeyframes != nil || layer.scaleKeyframes != nil {
+                Text("相邻帧的数值均匀变化。时间须从小到大；越界或重合时不修改时间。")
+                    .font(.system(size: 9))
+                    .foregroundColor(theme.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            MotionStudioKeyframeEditor(
+                title: "透明度", maximumValue: 1,
+                initialFrames: MotionStudioKeyframeEditor.defaultOpacity,
+                frames: keyframeBinding(\.opacityKeyframes), theme: theme
+            )
+            MotionStudioKeyframeEditor(
+                title: "缩放", maximumValue: 2,
+                initialFrames: MotionStudioKeyframeEditor.defaultScale,
+                frames: keyframeBinding(\.scaleKeyframes), theme: theme
             )
         }
     }
 
+    private func timeMetricRow(
+        _ title: String, seconds: Double,
+        value: Binding<Double>, range: ClosedRange<Double>
+    ) -> some View {
+        let unit = timeUnit
+        return LayerMetricRow(
+            title: title,
+            valueText: unit.display(seconds),
+            rangeText: "\(unit.number(range.lowerBound))–\(unit.display(range.upperBound))",
+            value: value,
+            range: range,
+            theme: theme,
+            unit: unit.symbol,
+            displayScale: unit.scale,
+            timeUnit: unit
+        )
+    }
+
+    private func fadeRow(_ title: String, segment: MotionStudioFadeSegment) -> some View {
+        timeMetricRow(
+            title, seconds: segment.seconds(for: layer),
+            value: Binding(
+                get: { segment.seconds(for: currentLayer ?? layer) },
+                set: { seconds in
+                    guard let currentLayer, currentLayer.opacityKeyframes == nil else { return }
+                    playback.pause()
+                    model.updateFadeDuration(id: layer.id, segment: segment, seconds: seconds)
+                }
+            ),
+            range: 0...segment.maximumSeconds(for: layer)
+        )
+    }
+
     private var effectBinding: Binding<MotionEffect> {
         Binding(
-            get: {
-                model.layers.first(where: { $0.id == layer.id })?.effect
-                    ?? layer.effect
-            },
+            get: { currentLayer?.effect ?? layer.effect },
             set: { value in
+                finishMotionStudioFieldEditing()
+                guard currentLayer != nil else { return }
                 playback.pause()
                 model.updateLayer(id: layer.id) { $0.effect = value }
             }
         )
     }
 
-    private func metricBinding(
-        _ keyPath: WritableKeyPath<MotionLayer, Double>
-    ) -> Binding<Double> {
+    private func layerBinding<Value>(_ keyPath: WritableKeyPath<MotionLayer, Value>) -> Binding<Value> {
         Binding(
-            get: {
-                model.layers.first(where: { $0.id == layer.id })?[keyPath: keyPath]
-                    ?? layer[keyPath: keyPath]
-            },
+            get: { (currentLayer ?? layer)[keyPath: keyPath] },
             set: { value in
+                guard currentLayer != nil else { return }
                 playback.pause()
                 model.updateLayer(id: layer.id) { $0[keyPath: keyPath] = value }
             }
         )
     }
 
+    private func metricBinding(_ keyPath: WritableKeyPath<MotionLayer, Double>) -> Binding<Double> {
+        layerBinding(keyPath)
+    }
+
+    private func keyframeBinding(
+        _ keyPath: WritableKeyPath<MotionLayer, [MotionKeyframe]?>
+    ) -> Binding<[MotionKeyframe]?> {
+        layerBinding(keyPath)
+    }
+
     private var pathBinding: Binding<MotionPath> {
-        Binding(
-            get: {
-                model.layers.first(where: { $0.id == layer.id })?.path
-                    ?? layer.path
-            },
-            set: { value in
-                model.updateLayer(id: layer.id) { $0.path = value }
-            }
-        )
+        layerBinding(\.path)
+    }
+
+    private var positionEasingBinding: Binding<MotionPositionEasing> {
+        layerBinding(\.positionEasing)
     }
 
     private func chooseReplacementImage(for layerID: UUID) {
+        finishMotionStudioFieldEditing()
+        playback.pause()
         let panel = NSOpenPanel()
         panel.title = "替换第 \(number) 层图片"
         panel.message = "只支持静态 PNG 或 JPEG，透明 PNG 会保留透明、方向和比例。"
@@ -955,6 +1268,8 @@ private struct LayerEditorCard: View {
             }
             guard let url else { return }
             DispatchQueue.main.async {
+                finishMotionStudioFieldEditing()
+                playback.pause()
                 model.replaceImage(for: targetLayerID, with: url)
             }
         }
@@ -967,6 +1282,7 @@ private struct PlaybackBar: View {
     let part: MotionPart
     let duration: Double
     let layerCount: Int
+    let timeUnit: MotionStudioTimeUnit
     let onToggle: () -> Void
     let theme: MotionStudioTheme
 
@@ -1000,11 +1316,7 @@ private struct PlaybackBar: View {
                 Spacer()
 
                 Text(
-                    String(
-                        format: "%.2f / %.2f s",
-                        playback.progress * duration,
-                        duration
-                    )
+                    "\(timeUnit.summaryNumber(playback.progress * duration)) / \(timeUnit.summary(duration))"
                 )
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundColor(theme.secondaryInk)
@@ -1040,23 +1352,57 @@ private struct LayerMetricRow: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let theme: MotionStudioTheme
+    let unit: String
+    var displayScale: Double = 1
+    var step: Double? = nil
+    var timeUnit: MotionStudioTimeUnit? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let scale = displayScale
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(theme.ink)
                 Spacer()
-                Text(valueText)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundColor(theme.amber)
+                MotionStudioNumericField(
+                    value: Binding(
+                        get: { value * scale },
+                        set: { value = $0 / scale }
+                    ),
+                    range: (range.lowerBound * scale)...(range.upperBound * scale),
+                    accessibilityName: "\(title)数值",
+                    unit: unit,
+                    timeUnit: timeUnit
+                )
+                .frame(width: 84, height: 22)
+                .disabled(range.lowerBound == range.upperBound)
+                Text(unit)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(theme.secondaryInk)
             }
 
-            Slider(value: $value, in: range)
-                .accentColor(theme.amber)
-                .accessibilityLabel(title)
-                .accessibilityValue(valueText)
+            // SwiftUI Slider requires a non-empty numeric span. Only the
+            // blocked segment is disabled; the full segment remains editable.
+            Group {
+                if let step {
+                    Slider(value: $value, in: range, step: step, onEditingChanged: { editing in
+                        if editing { finishMotionStudioFieldEditing() }
+                    })
+                } else {
+                    Slider(
+                        value: range.lowerBound < range.upperBound ? $value : .constant(0),
+                        in: range.lowerBound < range.upperBound ? range : 0...1,
+                        onEditingChanged: { editing in
+                            if editing { finishMotionStudioFieldEditing() }
+                        }
+                    )
+                }
+            }
+            .disabled(range.lowerBound == range.upperBound)
+            .accentColor(theme.amber)
+            .accessibilityLabel("\(title)滑块")
+            .accessibilityValue(valueText)
 
             Text(rangeText)
                 .font(.system(size: 8, design: .monospaced))
@@ -1139,5 +1485,168 @@ private struct IconButtonStyle: ButtonStyle {
                 )
             )
             .opacity(isEnabled ? 1 : 0.42)
+    }
+}
+
+/// Commit the focused AppKit editor before switching the model's group/layer or replacing a theme.
+func finishMotionStudioFieldEditing() {
+    guard let window = NSApp.keyWindow,
+          let editor = window.firstResponder as? NSTextView,
+          editor.isFieldEditor else { return }
+    if !window.makeFirstResponder(nil) {
+        window.endEditing(for: nil)
+    }
+}
+
+/// A precise input alongside sliders. Invalid/empty input reverts, out-of-range input clamps.
+/// Bare numbers use the visible unit; time fields also accept explicit s/ms suffixes.
+struct MotionStudioNumericField: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let accessibilityName: String
+    let unit: String
+    var timeUnit: MotionStudioTimeUnit? = nil
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        field.alignment = .right
+        field.bezelStyle = .roundedBezel
+        field.isEditable = true
+        field.isSelectable = true
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.submit(_:))
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        field.setAccessibilityLabel(accessibilityName)
+        field.setAccessibilityIdentifier(accessibilityName)
+        field.setAccessibilityHelp("单位：\(unit)；按回车或离开输入框提交" + (timeUnit == nil ? "" : "；也可输入 s 或 ms 后缀"))
+        field.isEnabled = isEnabled
+        if field.currentEditor() == nil {
+            context.coordinator.renderValue(in: field)
+        }
+    }
+
+    static func dismantleNSView(_ field: NSTextField, coordinator: Coordinator) {
+        field.delegate = nil
+        field.target = nil
+        coordinator.cancelEditing()
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: MotionStudioNumericField
+        private var editParent: MotionStudioNumericField?
+        private var initialText: String?
+        private var renderedText: String?
+
+        init(_ parent: MotionStudioNumericField) {
+            self.parent = parent
+        }
+
+        static func display(_ value: Double) -> String {
+            // Keep narrow fields readable; an unchanged formatted value is never written back.
+            var text = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
+            while text.last == "0" { text.removeLast() }
+            if text.last == "." { text.removeLast() }
+            return text == "-0" ? "0" : text
+        }
+
+        func controlTextDidBeginEditing(_ notification: Notification) {
+            guard notification.object is NSTextField else { return }
+            editParent = parent
+            initialText = renderedText ?? Self.display(parent.value)
+        }
+
+        func cancelEditing() {
+            editParent = nil
+            initialText = nil
+        }
+
+        func renderValue(in field: NSTextField) {
+            let text = Self.display(parent.value)
+            field.stringValue = text
+            renderedText = text
+        }
+
+        private func commit(_ field: NSTextField) {
+            // SwiftUI can refresh the representable during editing. The original
+            // binding, scale and unit still own this text, never the refreshed ones.
+            let target = editParent ?? parent
+            let original = initialText ?? renderedText ?? Self.display(target.value)
+            cancelEditing()
+            let current = target.value
+            let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text != original, let entered = Self.parse(text, timeUnit: target.timeUnit) {
+                let bounded = min(max(entered, target.range.lowerBound), target.range.upperBound)
+                if bounded != current { target.value = bounded }
+            }
+            renderValue(in: field)
+        }
+
+        static func parse(_ text: String, timeUnit: MotionStudioTimeUnit?) -> Double? {
+            var number = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var multiplier = 1.0
+            if let timeUnit {
+                if number.hasSuffix("ms") {
+                    number.removeLast(2)
+                    multiplier = timeUnit.scale / MotionStudioTimeUnit.milliseconds.scale
+                } else if number.hasSuffix("s") {
+                    number.removeLast()
+                    multiplier = timeUnit.scale
+                }
+            }
+            number = number.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")
+            guard let value = Double(number), value.isFinite else { return nil }
+            let converted = value * multiplier
+            return converted.isFinite ? converted : nil
+        }
+
+        @objc func submit(_ field: NSTextField) {
+            // Ending the field editor synchronously invokes controlTextDidEndEditing.
+            if field.currentEditor() != nil {
+                if field.window?.makeFirstResponder(nil) == false {
+                    field.window?.endEditing(for: field)
+                }
+            } else {
+                commit(field)
+            }
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            commit(field)
+        }
+    }
+}
+
+enum MotionStudioTimeUnit: Hashable {
+    case seconds
+    case milliseconds
+
+    var scale: Double { self == .seconds ? 1 : 1000 }
+    var symbol: String { self == .seconds ? "s" : "ms" }
+
+    func number(_ seconds: Double) -> String {
+        MotionStudioNumericField.Coordinator.display(seconds * scale)
+    }
+
+    func display(_ seconds: Double) -> String {
+        "\(number(seconds)) \(symbol)"
+    }
+
+    func summaryNumber(_ seconds: Double) -> String {
+        String(format: "%.2f", seconds * scale)
+    }
+
+    func summary(_ seconds: Double) -> String {
+        "\(summaryNumber(seconds)) \(symbol)"
     }
 }

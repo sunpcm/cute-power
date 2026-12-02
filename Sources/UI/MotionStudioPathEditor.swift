@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MotionStudioPathEditor: View {
     @Binding var path: MotionPath
+    @Binding var positionEasing: MotionPositionEasing
     let theme: MotionStudioTheme
     let onEditingChanged: (Bool) -> Void
 
@@ -90,11 +91,39 @@ struct MotionStudioPathEditor: View {
                 coordinateField(.control)
                 coordinateField(.end)
             }
+
+            HStack {
+                Text("位置缓动")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(theme.ink)
+                Spacer()
+                Picker("位置缓动", selection: Binding(
+                    get: { positionEasing },
+                    set: { value in
+                        finishMotionStudioFieldEditing()
+                        positionEasing = value
+                    }
+                )) {
+                    Text("线性").tag(MotionPositionEasing.linear)
+                    Text("缓入").tag(MotionPositionEasing.easeIn)
+                    Text("缓出").tag(MotionPositionEasing.easeOut)
+                    Text("缓入缓出").tag(MotionPositionEasing.easeInOut)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("位置缓动")
+            }
+
+            Text("只改变沿路径移动的快慢，不改变路径形状、透明度或缩放。")
+                .font(.system(size: 9))
+                .foregroundColor(theme.secondaryInk)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func presetButton(_ preset: MotionPath, title: String) -> some View {
         Button(title) {
+            finishMotionStudioFieldEditing()
             path = preset
             notifyEdit()
         }
@@ -137,7 +166,8 @@ struct MotionStudioPathEditor: View {
                     if let activeDrag, activeDrag.anchor == anchor {
                         origin = activeDrag.origin
                     } else {
-                        origin = point
+                        finishMotionStudioFieldEditing()
+                        origin = self.point(for: anchor)
                         activeDrag = PathDrag(anchor: anchor, origin: origin)
                         onEditingChanged(true)
                     }
@@ -274,8 +304,6 @@ struct MotionStudioPathEditor: View {
     }
 
     private func coordinateField(_ anchor: PathAnchor) -> some View {
-        let point = self.point(for: anchor)
-
         return VStack(alignment: .leading, spacing: 3) {
             Text(anchor.title)
                 .font(.system(size: 8, weight: .medium))
@@ -283,12 +311,12 @@ struct MotionStudioPathEditor: View {
             HStack(spacing: 3) {
                 coordinateField(
                     label: "X",
-                    value: point.x,
+                    anchor: anchor,
                     binding: coordinateBinding(anchor, .x)
                 )
                 coordinateField(
                     label: "Y",
-                    value: point.y,
+                    anchor: anchor,
                     binding: coordinateBinding(anchor, .y)
                 )
             }
@@ -298,22 +326,21 @@ struct MotionStudioPathEditor: View {
 
     private func coordinateField(
         label: String,
-        value: Double,
+        anchor: PathAnchor,
         binding: Binding<Double>
     ) -> some View {
         HStack(spacing: 2) {
             Text(label)
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundColor(color(for: activeAnchor).opacity(0.78))
-            TextField(
-                "",
+            MotionStudioNumericField(
                 value: binding,
-                formatter: coordinateFormatter
+                range: MotionPoint.coordinateRange,
+                accessibilityName: "\(anchor.title) \(label)",
+                unit: "pt"
             )
-            .textFieldStyle(.plain)
-            .font(.system(size: 9, weight: .medium, design: .monospaced))
-            .foregroundColor(theme.ink)
-            .accessibilityLabel("\(label) 坐标，当前 \(Int(value.rounded()))")
+            .frame(minWidth: 34, maxWidth: .infinity)
+            .frame(height: 20)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
@@ -395,14 +422,7 @@ struct MotionStudioPathEditor: View {
         }
     }
 
-    private var coordinateFormatter: NumberFormatter {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = 1
-        formatter.allowsFloats = true
-        return formatter
-    }
+
 }
 
 private enum PathAnchor: CaseIterable, Hashable {

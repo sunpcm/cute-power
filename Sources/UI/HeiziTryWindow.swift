@@ -11,16 +11,78 @@
 
 import AppKit
 
+protocol HeiziTryPhysicalEventTracking: AnyObject {
+    func beginPhysicalKeyEvent(_ id: UInt64)
+    func endPhysicalKeyEvent(_ id: UInt64)
+}
+
+/// 音效回调与输入事件分属不同队列。每次焦点、会话或暂停变化都推进代号，
+/// 让已经排队但尚未开始绘制的乐句探头失效。
+final class PhraseHeadDisplayGate {
+    private var generation: UInt64 = 0
+
+    func capture() -> UInt64 {
+        generation
+    }
+
+    func invalidate() {
+        generation &+= 1
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        generation == token
+    }
+}
+
+/// NSWindow 比 NSTextView 更早看到硬件 keyDown。中文输入法即使先吞掉
+/// editor.keyDown，这里仍能基于物理键码判断一次试打按键。
+final class HeiziTryWindowHost: NSWindow {
+    weak var physicalKeyResponder: NSResponder?
+    var onQualifiedPhysicalKeyDown: ((UInt64) -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        var physicalEvent: (
+            id: UInt64,
+            responder: NSResponder,
+            tracker: HeiziTryPhysicalEventTracking?
+        )?
+        if event.type == .keyDown,
+           !event.isARepeat,
+           let responder = physicalKeyResponder,
+           firstResponder === responder,
+           PhysicalKeyClassifier.classify(event) == .text {
+            let eventID = event.timestamp.bitPattern
+            let tracker = responder as? HeiziTryPhysicalEventTracking
+            tracker?.beginPhysicalKeyEvent(eventID)
+            physicalEvent = (eventID, responder, tracker)
+        }
+
+        super.sendEvent(event)
+
+        if let physicalEvent {
+            physicalEvent.tracker?.endPhysicalKeyEvent(physicalEvent.id)
+
+            // 普通空格会遵循既有 committed 规则请求 reset。音效必须在
+            // super.sendEvent 完成、且原 editor 仍聚焦后才登记，才能使用
+            // reset 之后的显示代号，而不是被同一次按键的重置丢弃。
+            if firstResponder === physicalEvent.responder {
+                onQualifiedPhysicalKeyDown?(physicalEvent.id)
+            }
+        }
+    }
+}
+
 final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
-    typealias PulseHandler = (CGPoint, Bool) -> Void
+    typealias PulseHandler = (CGPoint, Bool, UInt64?) -> Void
     typealias ResetHandler = () -> Void
 
     private let onPulse: PulseHandler
     private let onReset: ResetHandler
     private let onOpenMotionStudio: () -> Void
+    private let onPhysicalKeyDown: (UInt64) -> Void
 
-    private var window: NSWindow?
+    private var window: HeiziTryWindowHost?
     private var editor: HeiziTryTextView?
     private var progressLabel: NSTextField?
     private var displayedStreak = 0
@@ -30,10 +92,12 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     init(onPulse: @escaping PulseHandler,
          onReset: @escaping ResetHandler,
-         onOpenMotionStudio: @escaping () -> Void) {
+         onOpenMotionStudio: @escaping () -> Void,
+         onPhysicalKeyDown: @escaping (UInt64) -> Void = { _ in }) {
         self.onPulse = onPulse
         self.onReset = onReset
         self.onOpenMotionStudio = onOpenMotionStudio
+        self.onPhysicalKeyDown = onPhysicalKeyDown
         super.init()
     }
 
@@ -57,12 +121,27 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         renderStreakLabel()
     }
 
-    private func makeWindowIfNeeded() -> NSWindow {
+    /// 异步乐句头只接受当前可见、当前 key window 中且第一响应者正好是
+    /// 试打 editor 的位置。此处不经过辅助功能，也不会把旧窗口坐标带到新焦点。
+    func currentPhraseHeadCaretScreenPoint() -> CGPoint? {
+        guard let window, let editor,
+              window.isVisible,
+              window.isKeyWindow,
+              NSApp.keyWindow === window,
+              window.firstResponder === editor,
+              editor.window === window
+        else {
+            return nil
+        }
+        return editor.caretScreenPoint()
+    }
+
+    private func makeWindowIfNeeded() -> HeiziTryWindowHost {
         if let window {
             return window
         }
 
-        let window = NSWindow(
+        let window = HeiziTryWindowHost(
             contentRect: NSRect(x: 0, y: 0, width: 620, height: 500),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -99,6 +178,10 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
         let editor = makeEditor()
         self.editor = editor
+        window.physicalKeyResponder = editor
+        window.onQualifiedPhysicalKeyDown = { [weak self] eventID in
+            self?.onPhysicalKeyDown(eventID)
+        }
 
         let scrollView = NSScrollView()
         scrollView.borderType = .bezelBorder
@@ -170,8 +253,8 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             studioButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
         ])
 
-        editor.onCommittedInsertion = { [weak self] in
-            self?.handleCommittedInsertion()
+        editor.onCommittedInsertion = { [weak self] eventID in
+            self?.handleCommittedInsertion(eventID: eventID)
         }
         editor.onCommittedBackspace = { [weak self] in
             self?.handleCommittedBackspace()
@@ -251,14 +334,14 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
     }
 
-    private func handleCommittedInsertion() {
+    private func handleCommittedInsertion(eventID: UInt64?) {
         guard !isClearingEditor else { return }
         guard let editor, let point = editor.caretScreenPoint() else {
             requestReset()
             return
         }
 
-        onPulse(point, false)
+        onPulse(point, false, eventID)
     }
 
     private func handleCommittedBackspace() {
@@ -268,7 +351,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
             return
         }
 
-        onPulse(point, true)
+        onPulse(point, true, nil)
     }
 
     /// 插入、删除和输入法自身引起的 selection 变化不经过这里。只有明确的
@@ -340,17 +423,29 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 ///
 /// `setMarkedText` 是候选中的临时组合，不触发回调。`insertText` 才代表最终确认；
 /// 即使一次提交了多个汉字，这里也只触发一次。
-final class HeiziTryTextView: NSTextView {
+final class HeiziTryTextView: NSTextView, HeiziTryPhysicalEventTracking {
 
-    var onCommittedInsertion: (() -> Void)?
+    var onCommittedInsertion: ((UInt64?) -> Void)?
     var onCommittedBackspace: (() -> Void)?
     var onIntentionalBreak: (() -> Void)?
 
     private var suppressionDepth = 0
+    private var physicalEventID: UInt64?
     private let maximumAutomaticInsertionLength = 32
+
+    func beginPhysicalKeyEvent(_ id: UInt64) {
+        physicalEventID = id
+    }
+
+    func endPhysicalKeyEvent(_ id: UInt64) {
+        guard physicalEventID == id else { return }
+        physicalEventID = nil
+    }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
         let isSuppressed = suppressionDepth > 0
+        let committedPhysicalEventID = physicalEventID
+        physicalEventID = nil
         super.insertText(string, replacementRange: replacementRange)
         guard !isSuppressed else { return }
 
@@ -364,7 +459,7 @@ final class HeiziTryTextView: NSTextView {
             }
             return
         }
-        onCommittedInsertion?()
+        onCommittedInsertion?(committedPhysicalEventID)
     }
 
     override func setMarkedText(

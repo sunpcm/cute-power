@@ -58,6 +58,55 @@ enum MotionEffect: String, CaseIterable, Codable {
     case fade
 }
 
+struct MotionKeyframe: Codable, Equatable {
+    var time: Double
+    var value: Double
+
+    static func isValid(_ keyframes: [MotionKeyframe], valueRange: ClosedRange<Double>) -> Bool {
+        guard keyframes.count == 4,
+              keyframes.first?.time == 0,
+              keyframes.last?.time == 1,
+              keyframes.allSatisfy({
+                  $0.time.isFinite && $0.value.isFinite
+                      && (0.0...1.0).contains($0.time) && valueRange.contains($0.value)
+              }) else { return false }
+        return zip(keyframes, keyframes.dropFirst()).allSatisfy { $0.0.time < $0.1.time }
+    }
+
+    /// Sample a validated four-point track in layer-local normalized time.
+    static func value(at progress: Double, in keyframes: [MotionKeyframe]) -> Double? {
+        guard let first = keyframes.first, let last = keyframes.last else { return nil }
+        let t = progress.isFinite ? min(1, max(0, progress)) : 0
+        if t <= first.time { return first.value }
+        if t >= last.time { return last.value }
+        for (start, end) in zip(keyframes, keyframes.dropFirst()) where t <= end.time {
+            guard end.time > start.time else { return nil }
+            if t == end.time { return end.value }
+            let fraction = (t - start.time) / (end.time - start.time)
+            return start.value + (end.value - start.value) * fraction
+        }
+        return last.value
+    }
+}
+
+enum MotionPositionEasing: String, CaseIterable, Codable {
+    case linear
+    case easeIn
+    case easeOut
+    case easeInOut
+
+    func parameter(at progress: Double) -> Double {
+        let t = progress.isFinite ? min(1, max(0, progress)) : 0
+        switch self {
+        case .linear: return t
+        case .easeIn: return t * t
+        case .easeOut: return t * (2 - t)
+        case .easeInOut:
+            return t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t)
+        }
+    }
+}
+
 struct MotionLayer: Identifiable, Codable, Equatable {
     var id: UUID
     var size: Double
@@ -65,6 +114,16 @@ struct MotionLayer: Identifiable, Codable, Equatable {
     var delay: Double
     var path: MotionPath
     var effect: MotionEffect
+    var appearanceProbability: Double
+    var fadeInFraction: Double
+    var fadeOutFraction: Double
+    var opacityKeyframes: [MotionKeyframe]?
+    var scaleKeyframes: [MotionKeyframe]?
+    var positionEasing: MotionPositionEasing
+
+    var usesCustomMotion: Bool {
+        opacityKeyframes != nil || scaleKeyframes != nil || positionEasing != .linear
+    }
 
     static let delayRange = 0.0...2.0
 
@@ -74,7 +133,13 @@ struct MotionLayer: Identifiable, Codable, Equatable {
         duration: Double,
         delay: Double,
         path: MotionPath,
-        effect: MotionEffect
+        effect: MotionEffect,
+        appearanceProbability: Double = 1,
+        fadeInFraction: Double = 0.22,
+        fadeOutFraction: Double = 0.32,
+        opacityKeyframes: [MotionKeyframe]? = nil,
+        scaleKeyframes: [MotionKeyframe]? = nil,
+        positionEasing: MotionPositionEasing = .linear
     ) {
         self.id = id
         self.size = size
@@ -82,6 +147,61 @@ struct MotionLayer: Identifiable, Codable, Equatable {
         self.delay = delay
         self.path = path
         self.effect = effect
+        self.appearanceProbability = appearanceProbability
+        self.fadeInFraction = fadeInFraction
+        self.fadeOutFraction = fadeOutFraction
+        self.opacityKeyframes = opacityKeyframes
+        self.scaleKeyframes = scaleKeyframes
+        self.positionEasing = positionEasing
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, size, duration, delay, path, effect
+        case appearanceProbability, fadeInFraction, fadeOutFraction
+        case opacityKeyframes, scaleKeyframes, positionEasing
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Missing extension keys are legacy v2; present malformed values are not defaults.
+        func extensionValue(_ key: CodingKeys, default value: Double) throws -> Double {
+            guard container.contains(key) else { return value }
+            return try container.decode(Double.self, forKey: key)
+        }
+        self.init(
+            id: try container.decode(UUID.self, forKey: .id),
+            size: try container.decode(Double.self, forKey: .size),
+            duration: try container.decode(Double.self, forKey: .duration),
+            delay: try container.decode(Double.self, forKey: .delay),
+            path: try container.decode(MotionPath.self, forKey: .path),
+            effect: try container.decode(MotionEffect.self, forKey: .effect),
+            appearanceProbability: try extensionValue(.appearanceProbability, default: 1),
+            fadeInFraction: try extensionValue(.fadeInFraction, default: 0.22),
+            fadeOutFraction: try extensionValue(.fadeOutFraction, default: 0.32),
+            opacityKeyframes: try container.decodeIfPresent([MotionKeyframe].self, forKey: .opacityKeyframes),
+            scaleKeyframes: try container.decodeIfPresent([MotionKeyframe].self, forKey: .scaleKeyframes),
+            positionEasing: container.contains(.positionEasing)
+                ? try container.decode(MotionPositionEasing.self, forKey: .positionEasing)
+                : .linear
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(size, forKey: .size)
+        try container.encode(duration, forKey: .duration)
+        try container.encode(delay, forKey: .delay)
+        try container.encode(path, forKey: .path)
+        try container.encode(effect, forKey: .effect)
+        try container.encode(appearanceProbability, forKey: .appearanceProbability)
+        try container.encode(fadeInFraction, forKey: .fadeInFraction)
+        try container.encode(fadeOutFraction, forKey: .fadeOutFraction)
+        try container.encodeIfPresent(opacityKeyframes, forKey: .opacityKeyframes)
+        try container.encodeIfPresent(scaleKeyframes, forKey: .scaleKeyframes)
+        if positionEasing != .linear {
+            try container.encode(positionEasing, forKey: .positionEasing)
+        }
     }
 
     init(part: MotionPart) {
@@ -207,6 +327,12 @@ struct MotionSettings: Codable, Equatable {
         }.max() ?? 0
     }
 
+    var usesCustomMotion: Bool {
+        MotionPart.allCases.contains { part in
+            layers(for: part).contains(where: \.usesCustomMotion)
+        }
+    }
+
     func validated() throws -> MotionSettings {
         let allLayers = MotionPart.allCases.flatMap { layers(for: $0) }
         guard Set(allLayers.map(\.id)).count == allLayers.count else {
@@ -225,6 +351,13 @@ struct MotionSettings: Codable, Equatable {
                       Self.sizeRange(for: part).contains(layer.size),
                       Self.durationRange(for: part).contains(layer.duration),
                       MotionLayer.delayRange.contains(layer.delay),
+                      (0.0...1.0).contains(layer.appearanceProbability),
+                      (0.0...1.0).contains(layer.fadeInFraction),
+                      (0.0...1.0).contains(layer.fadeOutFraction),
+                      // Allow one ULP of rounding at the combined boundary.
+                      layer.fadeInFraction + layer.fadeOutFraction <= 1.0.nextUp,
+                      layer.opacityKeyframes.map({ MotionKeyframe.isValid($0, valueRange: 0...1) }) ?? true,
+                      layer.scaleKeyframes.map({ MotionKeyframe.isValid($0, valueRange: 0...2) }) ?? true,
                       Self.isValid(point: layer.path.start),
                       Self.isValid(point: layer.path.control),
                       Self.isValid(point: layer.path.end) else {
@@ -302,6 +435,7 @@ enum MotionThemeError: LocalizedError {
     case invalidTheme
     case unsupportedVersion
     case invalidDestination
+    case noPreviousTheme
     case imageTooLarge
     case unsupportedImage
     case unreadableTheme
@@ -314,6 +448,7 @@ enum MotionThemeError: LocalizedError {
         case .invalidTheme: return "主题文件已损坏或格式不正确。"
         case .unsupportedVersion: return "主题版本不受支持。"
         case .invalidDestination: return "主题文件必须使用 .cutepower 扩展名。"
+        case .noPreviousTheme: return "没有可恢复的上一份主题。"
         case .imageTooLarge: return "图片过大，请先缩小后再试。"
         case .unsupportedImage: return "只支持静态 PNG 或 JPEG 图片。"
         case .unreadableTheme: return "无法读取主题文件。"
@@ -334,6 +469,22 @@ final class MotionThemeStore: ObservableObject {
         let displayName: String
     }
 
+    private struct ThemeSnapshot {
+        let settings: MotionSettings
+        let records: [UUID: ImageRecord]
+        let images: [UUID: CGImage]
+    }
+
+    private struct PreviousThemeSnapshot {
+        let settings: MotionSettings
+        let records: [UUID: ImageRecord]
+    }
+
+    private struct PreviousThemeDocument: Codable {
+        let settings: MotionSettings
+        let images: [ImageRecord]
+    }
+
     private struct LegacyImageRecord: Codable {
         let part: MotionPart
         let fileName: String
@@ -345,24 +496,28 @@ final class MotionThemeStore: ObservableObject {
         let version: Int
         let settings: MotionSettings
         let images: [ImageRecord]
+        let previousTheme: PreviousThemeDocument?
 
         private enum CodingKeys: String, CodingKey {
             case format
             case version
             case settings
             case images
+            case previousTheme
         }
 
         init(
             format: String,
             version: Int,
             settings: MotionSettings,
-            images: [ImageRecord]
+            images: [ImageRecord],
+            previousTheme: PreviousThemeDocument?
         ) {
             self.format = format
             self.version = version
             self.settings = settings
             self.images = images
+            self.previousTheme = previousTheme
         }
 
         init(from decoder: Decoder) throws {
@@ -391,6 +546,14 @@ final class MotionThemeStore: ObservableObject {
                 }
             } else {
                 images = try container.decode([ImageRecord].self, forKey: .images)
+            }
+            do {
+                previousTheme = try container.decodeIfPresent(
+                    PreviousThemeDocument.self,
+                    forKey: .previousTheme
+                )
+            } catch {
+                previousTheme = nil
             }
         }
     }
@@ -469,9 +632,12 @@ final class MotionThemeStore: ObservableObject {
 
     private static let stateFormat = "cute-power-motion-theme-state"
     private static let themeFormat = "cute-power-motion-theme"
-    private static let version = 2
-    private static let supportedVersions = 1...2
-    private static let maximumStateBytes = 64 * 1024
+    private static let legacyVersion = 2
+    private static let customMotionVersion = 3
+    private static let supportedVersions = 1...3
+    // State can hold two complete 16-layer manifests (including both tracks
+    // on every layer and image metadata). Retain a bounded read/write budget.
+    private static let maximumStateBytes = 256 * 1024
     private static let maximumSourceImageBytes = 16 * 1024 * 1024
     private static let maximumStoredImageBytes = 8 * 1024 * 1024
     private static let maximumThemeBytes = 32 * 1024 * 1024
@@ -482,11 +648,16 @@ final class MotionThemeStore: ObservableObject {
     private let stateLock = NSRecursiveLock()
     private var imageRecords: [UUID: ImageRecord] = [:]
     private var loadedImages: [UUID: CGImage] = [:]
+    private var previousTheme: PreviousThemeSnapshot?
 
     init(directory: URL) {
         self.directory = directory.standardizedFileURL
         self.settings = MotionSettings()
         loadPersistedState()
+    }
+
+    var canRestorePreviousTheme: Bool {
+        withStateLock { previousTheme != nil }
     }
 
     func update(_ settings: MotionSettings) throws {
@@ -500,13 +671,17 @@ final class MotionThemeStore: ObservableObject {
                 retainedIDs.contains(layerID) ? nil : record
             }
             let nextImages = loadedImages.filter { retainedIDs.contains($0.key) }
-            let document = stateDocument(settings: validated, records: nextRecords)
+            let document = stateDocument(
+                settings: validated,
+                records: nextRecords,
+                previousTheme: previousTheme
+            )
             try persistState(document)
             self.settings = validated
             imageRecords = nextRecords
             loadedImages = nextImages
         }
-        removedRecords.forEach(removeStoredImage)
+        removeStoredImagesIfUnreferenced(removedRecords)
     }
 
     func image(for part: MotionPart) -> CGImage? {
@@ -589,7 +764,11 @@ final class MotionThemeStore: ObservableObject {
                     extraBytes: normalized.pngData.count
                 )
                 images[layerID] = normalized.image
-                let document = stateDocument(settings: settings, records: records)
+                let document = stateDocument(
+                    settings: settings,
+                    records: records,
+                    previousTheme: previousTheme
+                )
                 try persistState(document)
                 objectWillChange.send()
                 imageRecords = records
@@ -603,7 +782,9 @@ final class MotionThemeStore: ObservableObject {
             }
             throw MotionThemeError.writeFailed
         }
-        removeStoredImage(oldRecord)
+        if let oldRecord {
+            removeStoredImagesIfUnreferenced([oldRecord])
+        }
     }
 
     func restoreImage(for layerID: UUID) throws {
@@ -615,14 +796,20 @@ final class MotionThemeStore: ObservableObject {
             guard let old = records.removeValue(forKey: layerID) else { return nil }
             var images = loadedImages
             images.removeValue(forKey: layerID)
-            let document = stateDocument(settings: settings, records: records)
+            let document = stateDocument(
+                settings: settings,
+                records: records,
+                previousTheme: previousTheme
+            )
             try persistState(document)
             objectWillChange.send()
             imageRecords = records
             loadedImages = images
             return old
         }
-        removeStoredImage(oldRecord)
+        if let oldRecord {
+            removeStoredImagesIfUnreferenced([oldRecord])
+        }
     }
 
     func exportTheme(to url: URL) throws {
@@ -670,7 +857,7 @@ final class MotionThemeStore: ObservableObject {
             }
             let document = ThemeDocument(
                 format: Self.themeFormat,
-                version: Self.version,
+                version: settings.usesCustomMotion ? Self.customMotionVersion : Self.legacyVersion,
                 settings: settings,
                 images: images
             )
@@ -742,9 +929,21 @@ final class MotionThemeStore: ObservableObject {
             throw MotionThemeError.writeFailed
         }
 
-        let oldRecords: [ImageRecord]
+        var discardedRecords: [ImageRecord] = []
         do {
-            oldRecords = try withStateLock {
+            try withStateLock {
+                discardedRecords = Array(imageRecords.values)
+                if let previousTheme {
+                    discardedRecords += previousTheme.records.values
+                }
+                let currentSnapshot = PreviousThemeSnapshot(
+                    settings: settings,
+                    records: imageRecords
+                )
+                _ = try loadSnapshot(
+                    settings: currentSnapshot.settings,
+                    records: Array(currentSnapshot.records.values)
+                )
                 var records = imageRecords
                 var images = loadedImages
                 for layerID in Self.layerIDs(in: settings) {
@@ -757,24 +956,50 @@ final class MotionThemeStore: ObservableObject {
                         images[layerID] = normalized[layerID]?.image
                     }
                 }
-                let old = Array(imageRecords.values)
-                let state = stateDocument(settings: document.settings, records: records)
+                let state = stateDocument(
+                    settings: document.settings,
+                    records: records,
+                    previousTheme: currentSnapshot
+                )
                 try persistState(state)
                 objectWillChange.send()
                 imageRecords = records
                 loadedImages = images
                 settings = document.settings
-                return old
+                previousTheme = currentSnapshot
             }
         } catch {
             newURLs.forEach { try? fileManager.removeItem(at: $0) }
             throw error
         }
 
-        let retainedNames = Set(committedRecords.values.map(\.fileName))
-        oldRecords
-            .filter { !retainedNames.contains($0.fileName) }
-            .forEach(removeStoredImage)
+        removeStoredImagesIfUnreferenced(discardedRecords)
+    }
+
+    func restorePreviousTheme() throws {
+        var discardedRecords: [ImageRecord] = []
+        try withStateLock {
+            guard let previousTheme else {
+                throw MotionThemeError.noPreviousTheme
+            }
+            discardedRecords = Array(imageRecords.values)
+            let restored = try loadSnapshot(
+                settings: previousTheme.settings,
+                records: Array(previousTheme.records.values)
+            )
+            let state = stateDocument(
+                settings: restored.settings,
+                records: restored.records,
+                previousTheme: nil
+            )
+            try persistState(state)
+            objectWillChange.send()
+            settings = restored.settings
+            imageRecords = restored.records
+            loadedImages = restored.images
+            self.previousTheme = nil
+        }
+        removeStoredImagesIfUnreferenced(discardedRecords)
     }
 
     private func readThemeDocument(from url: URL) throws -> ThemeDocument {
@@ -823,49 +1048,108 @@ final class MotionThemeStore: ObservableObject {
             guard Self.supportedVersions.contains(document.version) else {
                 throw MotionThemeError.unsupportedVersion
             }
-            let nextSettings = try document.settings.validated()
-            let expectedIDs = Self.layerIDs(in: nextSettings)
-            guard document.images.count <= expectedIDs.count else {
-                throw MotionThemeError.invalidTheme
+            if let current = try? loadSnapshot(
+                settings: document.settings,
+                records: document.images
+            ) {
+                settings = current.settings
+                imageRecords = current.records
+                loadedImages = current.images
+            } else {
+                settings = MotionSettings()
+                imageRecords.removeAll()
+                loadedImages.removeAll()
             }
 
-            var records: [UUID: ImageRecord] = [:]
-            var images: [UUID: CGImage] = [:]
-            var totalBytes = 0
-            for record in document.images {
-                guard expectedIDs.contains(record.layerID),
-                      records[record.layerID] == nil,
-                      Self.isSafeStoredFileName(record.fileName),
-                      Self.isValidDisplayName(record.displayName) else {
-                    throw MotionThemeError.invalidTheme
-                }
-                let imageData = try Self.readFile(
-                    at: storedImageURL(fileName: record.fileName),
-                    maximumBytes: Self.maximumStoredImageBytes
-                )
-                let stored = try ThemeImageProcessor.decodeStoredPNG(
-                    imageData,
-                    displayName: record.displayName
-                )
-                let (nextTotal, overflow) = totalBytes.addingReportingOverflow(
-                    imageData.count
-                )
-                guard !overflow,
-                      nextTotal <= Self.maximumTotalImageBytes else {
-                    throw MotionThemeError.imageTooLarge
-                }
-                totalBytes = nextTotal
-                records[record.layerID] = record
-                images[record.layerID] = stored.image
+            if let previous = document.previousTheme,
+               let snapshot = try? loadPreviousThemeSnapshot(
+                   settings: previous.settings,
+                   records: previous.images
+               ) {
+                previousTheme = snapshot
+            } else {
+                previousTheme = nil
             }
-            imageRecords = records
-            loadedImages = images
-            settings = nextSettings
         } catch {
             imageRecords.removeAll()
             loadedImages.removeAll()
+            previousTheme = nil
             settings = MotionSettings()
         }
+    }
+
+    private func loadSnapshot(
+        settings: MotionSettings,
+        records documentRecords: [ImageRecord]
+    ) throws -> ThemeSnapshot {
+        let (validatedSettings, records) = try validateThemeManifest(
+            settings: settings,
+            records: documentRecords
+        )
+
+        var images: [UUID: CGImage] = [:]
+        var totalBytes = 0
+        for record in documentRecords {
+            let imageData = try Self.readFile(
+                at: storedImageURL(fileName: record.fileName),
+                maximumBytes: Self.maximumStoredImageBytes
+            )
+            let stored = try ThemeImageProcessor.decodeStoredPNG(
+                imageData,
+                displayName: record.displayName
+            )
+            let (nextTotal, overflow) = totalBytes.addingReportingOverflow(
+                imageData.count
+            )
+            guard !overflow,
+                  nextTotal <= Self.maximumTotalImageBytes else {
+                throw MotionThemeError.imageTooLarge
+            }
+            totalBytes = nextTotal
+            images[record.layerID] = stored.image
+        }
+        return ThemeSnapshot(
+            settings: validatedSettings,
+            records: records,
+            images: images
+        )
+    }
+
+    private func loadPreviousThemeSnapshot(
+        settings: MotionSettings,
+        records: [ImageRecord]
+    ) throws -> PreviousThemeSnapshot {
+        let (validatedSettings, validatedRecords) = try validateThemeManifest(
+            settings: settings,
+            records: records
+        )
+        return PreviousThemeSnapshot(
+            settings: validatedSettings,
+            records: validatedRecords
+        )
+    }
+
+    private func validateThemeManifest(
+        settings: MotionSettings,
+        records documentRecords: [ImageRecord]
+    ) throws -> (MotionSettings, [UUID: ImageRecord]) {
+        let validatedSettings = try settings.validated()
+        let expectedIDs = Self.layerIDs(in: validatedSettings)
+        guard documentRecords.count <= expectedIDs.count else {
+            throw MotionThemeError.invalidTheme
+        }
+
+        var records: [UUID: ImageRecord] = [:]
+        for record in documentRecords {
+            guard expectedIDs.contains(record.layerID),
+                  records[record.layerID] == nil,
+                  Self.isSafeStoredFileName(record.fileName),
+                  Self.isValidDisplayName(record.displayName) else {
+                throw MotionThemeError.invalidTheme
+            }
+            records[record.layerID] = record
+        }
+        return (validatedSettings, records)
     }
 
     private func persistState(_ document: StateDocument) throws {
@@ -902,15 +1186,39 @@ final class MotionThemeStore: ObservableObject {
         try? fileManager.removeItem(at: storedImageURL(fileName: record.fileName))
     }
 
+    private func removeStoredImagesIfUnreferenced(_ candidates: [ImageRecord]) {
+        withStateLock {
+            var referencedNames = Set(imageRecords.values.map(\.fileName))
+            if let previousTheme {
+                referencedNames.formUnion(previousTheme.records.values.map(\.fileName))
+            }
+            var removedNames: Set<String> = []
+            for record in candidates
+                where !referencedNames.contains(record.fileName)
+                && removedNames.insert(record.fileName).inserted {
+                removeStoredImage(record)
+            }
+        }
+    }
+
     private func stateDocument(
         settings: MotionSettings,
-        records: [UUID: ImageRecord]
+        records: [UUID: ImageRecord],
+        previousTheme: PreviousThemeSnapshot?
     ) -> StateDocument {
-        StateDocument(
+        let previousDocument = previousTheme.map { snapshot in
+            PreviousThemeDocument(
+                settings: snapshot.settings,
+                images: orderedRecords(snapshot.records, for: snapshot.settings)
+            )
+        }
+        return StateDocument(
             format: Self.stateFormat,
-            version: Self.version,
+            version: settings.usesCustomMotion || previousTheme?.settings.usesCustomMotion == true
+                ? Self.customMotionVersion : Self.legacyVersion,
             settings: settings,
-            images: orderedRecords(records, for: settings)
+            images: orderedRecords(records, for: settings),
+            previousTheme: previousDocument
         )
     }
 

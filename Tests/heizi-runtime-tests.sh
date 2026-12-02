@@ -14,6 +14,7 @@ swiftc -swift-version 5 \
   -framework ImageIO \
   "$repo_root/Sources/Core/HeiziRhythm.swift" \
   "$repo_root/Sources/Core/MotionThemeStore.swift" \
+  "$repo_root/Sources/Core/PianoPhraseGesture.swift" \
   "$repo_root/Sources/Core/HeiziVisualState.swift" \
   "$repo_root/Sources/Caret/AccessibilityCaret.swift" \
   "$repo_root/Sources/UI/HeiziArtwork.swift" \
@@ -21,6 +22,29 @@ swiftc -swift-version 5 \
   -o "$scratch/heizi-runtime-tests"
 
 "$scratch/heizi-runtime-tests"
+
+swiftc -swift-version 5 \
+  -module-cache-path "$scratch/module-cache" \
+  -framework AppKit \
+  -framework ApplicationServices \
+  -framework Carbon \
+  -framework Combine \
+  -framework CoreGraphics \
+  -framework CoreText \
+  -framework ImageIO \
+  -framework UniformTypeIdentifiers \
+  "$repo_root/Sources/App/AppDelegate.swift" \
+  "$repo_root/Sources/App/MenuBar.swift" \
+  "$repo_root/Sources/App/PianoMelodyController.swift" \
+  "$repo_root/Sources/App/Settings.swift" \
+  "$repo_root/Sources/App/Version.swift" \
+  "$repo_root/Sources/Core/"*.swift \
+  "$repo_root/Sources/Caret/"*.swift \
+  "$repo_root/Sources/UI/"*.swift \
+  "$repo_root/Tests/motion-studio-resilience-tests.swift" \
+  -o "$scratch/motion-studio-resilience-tests"
+
+"$scratch/motion-studio-resilience-tests"
 
 app_delegate="$repo_root/Sources/App/AppDelegate.swift"
 if ! grep -Fq 'NSWorkspace.shared.notificationCenter.addObserver' \
@@ -36,6 +60,18 @@ fi
 
 if ! grep -Fq 'synchronizeGlobalMonitorsWithSystemState' "$app_delegate"; then
   print -u2 "heizi-runtime-tests: FAIL: monitor reconciliation is missing"
+  exit 1
+fi
+
+piano_controller="$repo_root/Sources/App/PianoMelodyController.swift"
+if ! grep -Fq 'protocol PianoMelodyPlaying: AnyObject' "$piano_controller" \
+   || ! grep -Fq 'extension PianoMelodyPlayer: PianoMelodyPlaying {}' \
+      "$app_delegate" \
+   || ! grep -Fq 'PianoMelodyController(' "$app_delegate" \
+   || ! grep -Fq 'pianoMelodyController.play(onPhrase: { [weak self] gesture in' \
+      "$app_delegate" \
+   || ! grep -Fq 'pianoMelodyController.stopAndWait()' "$app_delegate"; then
+  print -u2 "heizi-runtime-tests: FAIL: piano playback does not use the serial controller"
   exit 1
 fi
 
@@ -59,7 +95,7 @@ fi
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
       "$repo_root/Resources/Info.plist") ( $(/usr/libexec/PlistBuddy \
       -c 'Print :CFBundleVersion' "$repo_root/Resources/Info.plist") )" \
-      != "0.3.1 ( 4 )" ]]; then
+      != "0.4.0 ( 10 )" ]]; then
   print -u2 "heizi-runtime-tests: FAIL: app version and build number are not synchronized"
   exit 1
 fi
@@ -127,8 +163,19 @@ if ! grep -Fq 'translation: value.translation' "$path_editor" \
   exit 1
 fi
 
-if ! grep -Fq 'motionStudioWindow?.commitPendingEdits()' "$app_delegate"; then
-  print -u2 "heizi-runtime-tests: FAIL: app termination does not flush studio edits"
+if ! grep -Fq 'motionStudioWindow?.prepareForClosing() ?? true' "$app_delegate" \
+   || ! grep -Fq 'return .terminateCancel' "$app_delegate"; then
+  print -u2 "heizi-runtime-tests: FAIL: app termination can discard a failed studio save"
+  exit 1
+fi
+
+if ! grep -Fq 'func prepareForClosing() -> Bool' "$studio_window" \
+   || ! grep -Fq 'case .retry:' "$studio_window" \
+   || ! grep -Fq 'case .discard:' "$studio_window" \
+   || ! grep -Fq 'case .keepEditing:' "$studio_window" \
+   || ! grep -Fq '放弃未保存编辑' "$studio_window" \
+   || ! grep -Fq '恢复上一个主题' "$studio_window"; then
+  print -u2 "heizi-runtime-tests: FAIL: studio close or previous-theme recovery UI is incomplete"
   exit 1
 fi
 
@@ -138,5 +185,7 @@ if grep -R -E -q \
   print -u2 "heizi-runtime-tests: FAIL: legacy logging, interception, or forbidden capture path found"
   exit 1
 fi
+
+"$repo_root/Tests/piano-melody-controller-tests.sh"
 
 print "heizi-runtime-static-checks: PASS"

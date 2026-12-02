@@ -14,7 +14,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     private var frameTimer: Timer?
 
     private let rhythm = HeiziRhythmState()
+    private let localPhraseHeadDisplayGate = PhraseHeadDisplayGate()
+    private let systemPhraseHeadDisplayGate = PhraseHeadDisplayGate()
     private var enabled = Settings.enabled
+    private var pianoMelodyEnabled = Settings.pianoMelodyEnabled
+    private let pianoMelodyController = PianoMelodyController(
+        label: "io.github.sunpcm.cute-power.piano-melody"
+    ) {
+        PianoMelodyPlayer()
+    }
     private var lastFocusToken: CaretFocusToken?
 
     private var enhancedUIApps: [pid_t: Int] = [:]
@@ -22,24 +30,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     private let maximumEnhancedUIAttempts = 6
 
     private lazy var tryWindow = HeiziTryWindow(
-        onPulse: { [weak self] point, isBackspace in
-            self?.handleLocalPulse(at: point, isBackspace: isBackspace)
+        onPulse: { [weak self] point, isBackspace, physicalEventID in
+            self?.handleLocalPulse(
+                at: point,
+                isBackspace: isBackspace,
+                physicalEventID: physicalEventID
+            )
         },
         onReset: { [weak self] in
             self?.resetRhythm(clearArtwork: true, resetFocus: true)
         },
         onOpenMotionStudio: { [weak self] in
             self?.openMotionStudio()
+        },
+        onPhysicalKeyDown: { [weak self] physicalEventID in
+            self?.handleLocalPhysicalKeyDown(physicalEventID: physicalEventID)
         }
     )
 
     private var motionStudioWindow: MotionStudioWindow?
 
-    private enum GlobalKeyAction {
-        case text
-        case backspace
-        case reset
-        case ignore
+    init(workbenchWindow: MotionStudioWindow? = nil) {
+        self.motionStudioWindow = workbenchWindow
+        super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         installObservers()
 
         installGlobalMonitorsIfTrusted()
+        synchronizePianoMelodyActivity()
         refreshMenuBar()
 
         let opensStudioOnly = ProcessInfo.processInfo.arguments.contains("--studio")
@@ -64,15 +78,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     func applicationShouldTerminate(
         _ sender: NSApplication
     ) -> NSApplication.TerminateReply {
-        motionStudioWindow?.commitPendingEdits()
+        guard motionStudioWindow?.prepareForClosing() ?? true else {
+            return .terminateCancel
+        }
         return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        invalidatePhraseHeadDisplays()
         rhythmResetTimer?.invalidate()
         frameTimer?.invalidate()
         monitorHealthTimer?.invalidate()
         removeGlobalInputMonitors()
+        pianoMelodyController.stopAndWait()
     }
 
     private func installObservers() {
@@ -149,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     @discardableResult
     private func installGlobalMonitorsIfTrusted() -> Bool {
         guard AXIsProcessTrusted(), sessionAllowsFeedback() else {
+            systemPhraseHeadDisplayGate.invalidate()
             removeGlobalInputMonitors()
             refreshMenuBar()
             return false
@@ -210,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     private func handleGlobalKeyDown(_ event: NSEvent) {
         guard enabled else { return }
         guard AXIsProcessTrusted() else {
+            systemPhraseHeadDisplayGate.invalidate()
             removeGlobalInputMonitors()
             monitorHealthTimer?.invalidate()
             monitorHealthTimer = nil
@@ -227,7 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
             return
         }
 
-        let action = classify(event)
+        let action = PhysicalKeyClassifier.classify(event)
         if event.isARepeat, action == .text || action == .backspace {
             return
         }
@@ -240,54 +260,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
             return
 
         case .text:
-            guard let point = exactTextInsertionPoint() else { return }
-            applyPulse(at: point, kind: .text)
+            guard let frontmostPID = NSWorkspace.shared.frontmostApplication?
+                    .processIdentifier,
+                  let caret = exactTextInsertionContext(),
+                  caret.focusToken.processIdentifier == frontmostPID
+            else {
+                return
+            }
+            let physicalEventID = event.timestamp.bitPattern
+            let displayToken = systemPhraseHeadDisplayGate.capture()
+            applyPulse(
+                at: caret.point,
+                kind: .text,
+                headEventID: physicalEventID
+            )
+            playPianoNoteIfActive(
+                headEventID: physicalEventID,
+                phraseContext: .system(
+                    processIdentifier: frontmostPID,
+                    focusToken: caret.focusToken,
+                    displayToken: displayToken
+                )
+            )
 
         case .backspace:
             guard let point = exactTextInsertionPoint() else { return }
-            applyPulse(at: point, kind: .backspace)
+            applyPulse(at: point, kind: .backspace, headEventID: nil)
         }
     }
-
-    private func classify(_ event: NSEvent) -> GlobalKeyAction {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if !modifiers.intersection([.command, .control, .option, .function]).isEmpty {
-            return .reset
-        }
-
-        if event.keyCode == 51 {
-            return .backspace
-        }
-
-        if Self.resetKeyCodes.contains(event.keyCode) {
-            return .reset
-        }
-
-        if Self.textKeyCodes.contains(event.keyCode) {
-            return .text
-        }
-
-        return .ignore
-    }
-
-    private static let resetKeyCodes: Set<UInt16> = [
-        48, 53, 71, 109, 110, 111, 113, 114,
-        115, 116, 117, 118, 119, 120, 121,
-        122, 123, 124, 125, 126,
-    ]
-
-    /// ANSI text, space, return, keypad digits and keypad punctuation.
-    private static let textKeyCodes: Set<UInt16> = {
-        var codes = Set(UInt16(0)...UInt16(50))
-        codes.remove(48)  // Tab
-        codes.remove(51)  // Backspace has its own gentle path
-        codes.remove(53)  // Escape
-        codes.formUnion(36...38)
-        codes.formUnion(65...70)
-        codes.formUnion(75...82)
-        codes.formUnion(83...92)
-        return codes
-    }()
 
     private func sessionAllowsFeedback() -> Bool {
         guard let session = CGSessionCopyCurrentDictionary() as NSDictionary? else {
@@ -322,6 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     /// revocation. It never asks macOS to show a permission prompt.
     private func synchronizeGlobalMonitorsWithSystemState() {
         guard AXIsProcessTrusted() else {
+            systemPhraseHeadDisplayGate.invalidate()
             monitorHealthTimer?.invalidate()
             monitorHealthTimer = nil
             removeGlobalInputMonitors()
@@ -355,23 +356,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         }
     }
 
-    private func exactTextInsertionPoint() -> CGPoint? {
+    private func exactTextInsertionContext() -> (
+        point: CGPoint,
+        focusToken: CaretFocusToken
+    )? {
         enableEnhancedAccessibilityForFrontmost()
         let resolution = resolveCaret()
 
-        if let token = resolution.focusToken {
-            if let lastFocusToken, lastFocusToken != token {
-                resetRhythm(clearArtwork: true, resetFocus: false)
-            }
-            lastFocusToken = token
-        } else {
+        guard let focusToken = resolution.focusToken,
+              let point = resolution.point
+        else {
             resetRhythm(clearArtwork: true, resetFocus: true)
-        }
-
-        guard let point = resolution.point else {
             return nil
         }
-        return point
+
+        if let lastFocusToken, lastFocusToken != focusToken {
+            resetRhythm(clearArtwork: true, resetFocus: false)
+        }
+        lastFocusToken = focusToken
+        return (point, focusToken)
+    }
+
+    private func exactTextInsertionPoint() -> CGPoint? {
+        exactTextInsertionContext()?.point
     }
 
     @discardableResult
@@ -425,15 +432,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
 
     // MARK: - Shared rhythm
 
-    private func handleLocalPulse(at point: CGPoint, isBackspace: Bool) {
+    private func handleLocalPhysicalKeyDown(physicalEventID: UInt64) {
+        let displayToken = localPhraseHeadDisplayGate.capture()
+        playPianoNoteIfActive(
+            headEventID: physicalEventID,
+            phraseContext: .local(displayToken: displayToken)
+        )
+    }
+
+    private enum PhraseDisplayContext {
+        case local(displayToken: UInt64)
+        case system(
+            processIdentifier: pid_t,
+            focusToken: CaretFocusToken,
+            displayToken: UInt64
+        )
+    }
+
+    private func invalidatePhraseHeadDisplays() {
+        localPhraseHeadDisplayGate.invalidate()
+        systemPhraseHeadDisplayGate.invalidate()
+    }
+
+    private func playPianoNoteIfActive(
+        headEventID: UInt64,
+        phraseContext: PhraseDisplayContext
+    ) {
+        guard enabled, pianoMelodyEnabled else { return }
+        pianoMelodyController.play(onPhrase: { [weak self] gesture in
+            self?.displayPhraseHead(
+                gesture,
+                headEventID: headEventID,
+                context: phraseContext
+            )
+        })
+    }
+
+    private func displayPhraseHead(
+        _ gesture: PianoPhraseGesture,
+        headEventID: UInt64,
+        context: PhraseDisplayContext
+    ) {
+        guard enabled, pianoMelodyEnabled else { return }
+
+        switch context {
+        case .local(let displayToken):
+            guard localPhraseHeadDisplayGate.isCurrent(displayToken),
+                  let screenPoint = tryWindow.currentPhraseHeadCaretScreenPoint()
+            else {
+                return
+            }
+            addPhraseHead(
+                gesture,
+                headEventID: headEventID,
+                at: screenPoint
+            )
+
+        case .system(
+            let processIdentifier,
+            let previousFocusToken,
+            let displayToken
+        ):
+            guard systemPhraseHeadDisplayGate.isCurrent(displayToken),
+                  AXIsProcessTrusted(),
+                  !IsSecureEventInputEnabled(),
+                  sessionAllowsFeedback(),
+                  let frontmostProcessIdentifier =
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  frontmostProcessIdentifier == processIdentifier,
+                  frontmostProcessIdentifier
+                    != ProcessInfo.processInfo.processIdentifier
+            else {
+                return
+            }
+            let resolution = resolveCaret()
+            guard let point = resolution.point,
+                  let focusToken = resolution.focusToken,
+                  focusToken == previousFocusToken,
+                  focusToken.processIdentifier == processIdentifier
+            else {
+                return
+            }
+            addPhraseHead(
+                gesture,
+                headEventID: headEventID,
+                at: point
+            )
+        }
+    }
+
+    private func synchronizePianoMelodyActivity() {
+        pianoMelodyController.setActive(enabled && pianoMelodyEnabled)
+    }
+
+    private func handleLocalPulse(
+        at point: CGPoint,
+        isBackspace: Bool,
+        physicalEventID: UInt64?
+    ) {
         guard enabled else {
             tryWindow.updateStreak(0, didPeek: false)
             return
         }
-        applyPulse(at: point, kind: isBackspace ? .backspace : .text)
+        applyPulse(
+            at: point,
+            kind: isBackspace ? .backspace : .text,
+            headEventID: physicalEventID
+        )
     }
 
-    private func applyPulse(at screenPoint: CGPoint, kind: HeiziPulseKind) {
+    private func applyPulse(
+        at screenPoint: CGPoint,
+        kind: HeiziPulseKind,
+        headEventID: UInt64?
+    ) {
         let decision = rhythm.pulse(kind, at: ProcessInfo.processInfo.systemUptime)
         guard decision.accepted else { return }
 
@@ -443,7 +555,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
             addArtwork(
                 at: screenPoint,
                 gentle: decision.gentle,
-                startPeek: decision.startedPeek
+                startPeek: decision.startedPeek,
+                headEventID: headEventID
             )
         }
 
@@ -470,6 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     }
 
     private func resetRhythm(clearArtwork: Bool, resetFocus: Bool) {
+        invalidatePhraseHeadDisplays()
         rhythmResetTimer?.invalidate()
         rhythmResetTimer = nil
         rhythm.reset()
@@ -490,7 +604,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
 
     // MARK: - Artwork
 
-    private func addArtwork(at screenPoint: CGPoint, gentle: Bool, startPeek: Bool) {
+    private func addArtwork(
+        at screenPoint: CGPoint,
+        gentle: Bool,
+        startPeek: Bool,
+        headEventID: UInt64?
+    ) {
         guard let entry = overlays.first(where: {
             $0.screen.frame.contains(screenPoint)
         }) else {
@@ -511,7 +630,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
             gentle: gentle,
             now: now,
             settings: settings,
-            theme: MotionThemeStore.shared
+            theme: MotionThemeStore.shared,
+            phraseGesture: nil,
+            headEventID: nil
         )
         if startPeek {
             entry.view.visualState.addComposition(
@@ -521,9 +642,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
                 gentle: false,
                 now: now,
                 settings: settings,
-                theme: MotionThemeStore.shared
+                theme: MotionThemeStore.shared,
+                phraseGesture: nil,
+                headEventID: headEventID
             )
         }
+        entry.view.needsDisplay = true
+        startFrameLoop()
+    }
+
+    private func addPhraseHead(
+        _ gesture: PianoPhraseGesture,
+        headEventID: UInt64,
+        at screenPoint: CGPoint
+    ) {
+        guard let entry = overlays.first(where: {
+            $0.screen.frame.contains(screenPoint)
+        }) else {
+            return
+        }
+
+        let windowPoint = entry.window.convertPoint(fromScreen: screenPoint)
+        let caretPoint = entry.view.convert(windowPoint, from: nil)
+        guard entry.view.bounds.contains(caretPoint) else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        entry.view.visualState.addComposition(
+            for: .head,
+            at: caretPoint,
+            in: entry.view.bounds,
+            gentle: false,
+            now: now,
+            settings: MotionThemeStore.shared.settings,
+            theme: MotionThemeStore.shared,
+            phraseGesture: gesture,
+            headEventID: headEventID
+        )
         entry.view.needsDisplay = true
         startFrameLoop()
     }
@@ -554,6 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     }
 
     private func rebuildOverlays() {
+        invalidatePhraseHeadDisplays()
         for entry in overlays {
             entry.window.orderOut(nil)
         }
@@ -590,6 +745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
     private var menuBarState: MenuBarState {
         MenuBarState(
             enabled: enabled,
+            pianoMelodyEnabled: pianoMelodyEnabled,
             accessibilityGranted: AXIsProcessTrusted()
         )
     }
@@ -604,6 +760,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         if !enabled {
             resetRhythm(clearArtwork: true, resetFocus: true)
         }
+        synchronizePianoMelodyActivity()
+        refreshMenuBar()
+    }
+
+    func togglePianoMelody() {
+        invalidatePhraseHeadDisplays()
+        pianoMelodyEnabled.toggle()
+        Settings.pianoMelodyEnabled = pianoMelodyEnabled
+        synchronizePianoMelodyActivity()
         refreshMenuBar()
     }
 
@@ -622,3 +787,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, MenuBarActions {
         window.show()
     }
 }
+
+extension PianoMelodyPlayer: PianoMelodyPlaying {}

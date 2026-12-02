@@ -39,7 +39,7 @@ var insertions = 0
 var backspaces = 0
 var intentionalBreaks = 0
 
-editor.onCommittedInsertion = {
+editor.onCommittedInsertion = { _ in
     insertions += 1
 }
 editor.onCommittedBackspace = {
@@ -108,7 +108,7 @@ expect(insertions == insertionsBeforeUndo + 1, "撤销不会制造新的留爪")
 let application = NSApplication.shared
 _ = application
 
-let window = NSWindow(
+let window = HeiziTryWindowHost(
     contentRect: NSRect(x: 0, y: 0, width: 620, height: 420),
     styleMask: [.titled, .resizable],
     backing: .buffered,
@@ -145,6 +145,7 @@ windowEditor.autoresizingMask = [.width]
 windowEditor.textContainerInset = NSSize(width: 12, height: 12)
 scrollView.documentView = windowEditor
 contentView.addSubview(scrollView)
+window.physicalKeyResponder = windowEditor
 window.layoutIfNeeded()
 windowEditor.layoutSubtreeIfNeeded()
 window.makeKey()
@@ -190,11 +191,19 @@ expect(
 
 var windowInsertions = 0
 var windowBackspaces = 0
-windowEditor.onCommittedInsertion = {
+var windowPhysicalKeys = 0
+var windowPhysicalEventIDs: [UInt64] = []
+var windowCommittedEventIDs: [UInt64?] = []
+windowEditor.onCommittedInsertion = { eventID in
     windowInsertions += 1
+    windowCommittedEventIDs.append(eventID)
 }
 windowEditor.onCommittedBackspace = {
     windowBackspaces += 1
+}
+window.onQualifiedPhysicalKeyDown = { eventID in
+    windowPhysicalKeys += 1
+    windowPhysicalEventIDs.append(eventID)
 }
 
 guard let normalKeyEvent = NSEvent.keyEvent(
@@ -212,9 +221,28 @@ guard let normalKeyEvent = NSEvent.keyEvent(
     fputs("失败：无法创建真实窗口普通按键事件\n", stderr)
     exit(1)
 }
-windowEditor.keyDown(with: normalKeyEvent)
+window.sendEvent(normalKeyEvent)
 expect(windowEditor.string == "猫", "普通按键保持原生直接输入")
 expect(windowInsertions == 1, "普通按键触发一次上屏回调")
+expect(windowPhysicalKeys == 1, "窗口入口为首个合格物理键只播放一次")
+expect(
+    windowPhysicalEventIDs == [normalKeyEvent.timestamp.bitPattern],
+    "物理键播放使用事件 timestamp bitPattern"
+)
+expect(
+    windowCommittedEventIDs == [normalKeyEvent.timestamp.bitPattern],
+    "同一次物理事件的上屏回调携带相同事件 ID"
+)
+
+let phraseDisplayGate = PhraseHeadDisplayGate()
+let stalePhraseToken = phraseDisplayGate.capture()
+var stalePhraseWasDrawn = false
+let delayedPhraseDraw = DispatchWorkItem {
+    stalePhraseWasDrawn = phraseDisplayGate.isCurrent(stalePhraseToken)
+}
+phraseDisplayGate.invalidate()
+delayedPhraseDraw.perform()
+expect(!stalePhraseWasDrawn, "焦点或暂停变化后延迟乐句头不会补画")
 
 guard let repeatedKeyEvent = NSEvent.keyEvent(
     with: .keyDown,
@@ -231,10 +259,171 @@ guard let repeatedKeyEvent = NSEvent.keyEvent(
     fputs("失败：无法创建真实窗口自动重复事件\n", stderr)
     exit(1)
 }
-windowEditor.keyDown(with: repeatedKeyEvent)
+window.sendEvent(repeatedKeyEvent)
 expect(windowEditor.string == "猫咪", "自动重复按键仍保持原生字符编辑")
 expect(windowInsertions == 1, "自动重复按键不触发新的上屏回调")
 expect(windowBackspaces == 0, "自动重复按键不制造退格反馈")
+expect(windowPhysicalKeys == 1, "长按自动重复键保持静音")
+expect(windowPhysicalEventIDs.count == 1, "自动重复不会登记新的物理事件 ID")
+
+guard let backspaceEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [],
+    timestamp: ProcessInfo.processInfo.systemUptime,
+    windowNumber: window.windowNumber,
+    context: nil,
+    characters: "\u{8}",
+    charactersIgnoringModifiers: "\u{8}",
+    isARepeat: false,
+    keyCode: 51
+) else {
+    fputs("失败：无法创建退格按键事件\n", stderr)
+    exit(1)
+}
+window.sendEvent(backspaceEvent)
+expect(windowPhysicalKeys == 1, "退格保持静音")
+expect(windowPhysicalEventIDs.count == 1, "退格不登记物理事件 ID")
+
+guard let navigationEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [.function],
+    timestamp: ProcessInfo.processInfo.systemUptime,
+    windowNumber: window.windowNumber,
+    context: nil,
+    characters: "\u{F703}",
+    charactersIgnoringModifiers: "\u{F703}",
+    isARepeat: false,
+    keyCode: 124
+) else {
+    fputs("失败：无法创建导航按键事件\n", stderr)
+    exit(1)
+}
+window.sendEvent(navigationEvent)
+expect(windowPhysicalKeys == 1, "导航键保持静音")
+expect(windowPhysicalEventIDs.count == 1, "导航键不登记物理事件 ID")
+
+guard let shortcutEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [.command],
+    timestamp: ProcessInfo.processInfo.systemUptime,
+    windowNumber: window.windowNumber,
+    context: nil,
+    characters: "k",
+    charactersIgnoringModifiers: "k",
+    isARepeat: false,
+    keyCode: 40
+) else {
+    fputs("失败：无法创建快捷键事件\n", stderr)
+    exit(1)
+}
+window.sendEvent(shortcutEvent)
+expect(windowPhysicalKeys == 1, "快捷键保持静音")
+expect(windowPhysicalEventIDs.count == 1, "快捷键不登记物理事件 ID")
+
+windowEditor.setMarkedText(
+    "nihao",
+    selectedRange: NSRange(location: 5, length: 0),
+    replacementRange: notFound
+)
+expect(windowPhysicalKeys == 1, "marked text 更新本身不触发播放")
+
+guard let compositionKeyEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [],
+    timestamp: ProcessInfo.processInfo.systemUptime,
+    windowNumber: window.windowNumber,
+    context: nil,
+    characters: "n",
+    charactersIgnoringModifiers: "n",
+    isARepeat: false,
+    keyCode: 45
+) else {
+    fputs("失败：无法创建拼音组合事件\n", stderr)
+    exit(1)
+}
+window.sendEvent(compositionKeyEvent)
+expect(windowPhysicalKeys == 2, "拼音组合态物理键仍播放一次")
+expect(
+    windowPhysicalEventIDs.last == compositionKeyEvent.timestamp.bitPattern,
+    "拼音组合物理键携带自身事件 ID"
+)
+
+guard let candidateSpaceEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [],
+    timestamp: ProcessInfo.processInfo.systemUptime,
+    windowNumber: window.windowNumber,
+    context: nil,
+    characters: " ",
+    charactersIgnoringModifiers: " ",
+    isARepeat: false,
+    keyCode: 49
+) else {
+    fputs("失败：无法创建候选空格事件\n", stderr)
+    exit(1)
+}
+window.sendEvent(candidateSpaceEvent)
+expect(windowPhysicalKeys == 3, "输入法候选空格播放一次")
+expect(
+    windowPhysicalEventIDs.last == candidateSpaceEvent.timestamp.bitPattern,
+    "候选空格携带自身事件 ID"
+)
+
+windowEditor.clearTrialContents()
+let phraseSpaceGate = PhraseHeadDisplayGate()
+var phraseSpaceResetCount = 0
+var phraseSpaceDisplayToken: UInt64?
+windowEditor.onIntentionalBreak = {
+    phraseSpaceResetCount += 1
+    phraseSpaceGate.invalidate()
+}
+window.onQualifiedPhysicalKeyDown = { eventID in
+    windowPhysicalKeys += 1
+    windowPhysicalEventIDs.append(eventID)
+    phraseSpaceDisplayToken = phraseSpaceGate.capture()
+}
+
+guard let phraseSpaceEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [],
+    timestamp: 6_000.375,
+    windowNumber: window.windowNumber,
+    context: nil,
+    characters: " ",
+    charactersIgnoringModifiers: " ",
+    isARepeat: false,
+    keyCode: 49
+) else {
+    fputs("失败：无法创建乐句空格事件\n", stderr)
+    exit(1)
+}
+window.sendEvent(phraseSpaceEvent)
+expect(phraseSpaceResetCount == 1, "普通空格保留既有的连续节奏重置")
+expect(windowPhysicalKeys == 4, "作为乐句音的空格仍按物理键播放一次")
+expect(
+    windowPhysicalEventIDs.last == phraseSpaceEvent.timestamp.bitPattern,
+    "作为乐句音的空格携带自身事件 ID"
+)
+expect(
+    phraseSpaceDisplayToken.map(phraseSpaceGate.isCurrent) == true,
+    "乐句空格在 super.sendEvent 的重置完成后取得有效显示代号"
+)
+
+let otherResponder = NSResponder()
+if window.makeFirstResponder(otherResponder) {
+    window.sendEvent(normalKeyEvent)
+    expect(windowPhysicalKeys == 4, "第一响应者不是试打 editor 时保持静音")
+    expect(windowPhysicalEventIDs.count == 4, "非试打 editor 不登记物理事件 ID")
+} else {
+    fputs("失败：无法切换测试第一响应者\n", stderr)
+    exit(1)
+}
 window.close()
 
 print("本地 IME 合成行为验证全部通过。")

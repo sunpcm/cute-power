@@ -78,6 +78,9 @@ struct HeiziRenderedLayer {
     let displayPhase: CGFloat
     let image: CGImage?
     let effect: MotionEffect
+    let reveal: CGFloat?
+    let usesCustomOpacity: Bool
+    let phraseGesture: PianoPhraseGesture?
 }
 
 struct HeiziCompositionLayer {
@@ -90,9 +93,12 @@ struct HeiziComposition {
     let part: MotionPart
     let bornAt: TimeInterval
     let endAt: TimeInterval
+    let caret: CGPoint
     let canvas: CGRect
     let gentle: Bool
     let layers: [HeiziCompositionLayer]
+    var phraseGesture: PianoPhraseGesture?
+    let headEventID: UInt64?
 }
 
 /// Visual-only state. Positions and canvas rectangles use the y-down coordinate
@@ -103,6 +109,8 @@ struct HeiziVisualState {
     private(set) var compositions: [HeiziComposition] = []
     private let maximumPawCount = 24
     private let maximumCompositionCountPerPart = 32
+    private let maximumRememberedHeadEventCount = 128
+    private var headEventBornAt: [UInt64: TimeInterval] = [:]
     private static let completeHeadDisplayPhase: CGFloat = 0.70
     private static let gentlePawSizeScale = 13.0 / 19.0
     private static let gentleClassicDurationScale = 0.42 / 0.62
@@ -117,8 +125,30 @@ struct HeiziVisualState {
                                  gentle: Bool,
                                  now: TimeInterval,
                                  settings: MotionSettings,
-                                 theme: MotionThemeStore? = nil) {
+                                 theme: MotionThemeStore? = nil,
+                                 phraseGesture: PianoPhraseGesture? = nil,
+                                 headEventID: UInt64? = nil,
+                                 probabilityRoll: (UUID) -> Double = { _ in Double.random(in: 0..<1) }) {
         guard canvas.width > 0, canvas.height > 0 else { return }
+
+        let nextPhraseGesture = part == .head ? phraseGesture : nil
+        let nextHeadEventID = part == .head ? headEventID : nil
+        if part == .head {
+            if let nextHeadEventID,
+               headEventBornAt[nextHeadEventID] != nil {
+                upgradeHeadComposition(
+                    eventID: nextHeadEventID,
+                    phraseGesture: nextPhraseGesture,
+                    now: now
+                )
+                return
+            }
+
+            if nextPhraseGesture == nil,
+               activePhraseCompositionIndex(at: now) != nil {
+                return
+            }
+        }
 
         let headAnchor = HeiziArtworkGeometry.pawPoint(
             above: caret,
@@ -127,6 +157,7 @@ struct HeiziVisualState {
             settings: settings
         )
         var snapshots: [HeiziCompositionLayer] = []
+        var hasEligibleLayer = false
 
         for layer in settings.layers(for: part).prefix(MotionSettings.maximumLayers) {
             let duration = Self.effectiveDuration(
@@ -167,6 +198,12 @@ struct HeiziVisualState {
             guard let baseFrame, baseFrame.width > 0, baseFrame.height > 0 else {
                 continue
             }
+            hasEligibleLayer = true
+            let probability = layer.appearanceProbability
+            guard probability > 0,
+                  probability >= 1 || probabilityRoll(layer.id) < probability else {
+                continue
+            }
             snapshots.append(
                 HeiziCompositionLayer(
                     layer: layer,
@@ -176,7 +213,19 @@ struct HeiziVisualState {
             )
         }
 
+        // A probability miss still consumes this head event. A second input
+        // source may upgrade a visible group, but must not reroll a missed one.
+        if hasEligibleLayer, let nextHeadEventID {
+            rememberHeadEvent(nextHeadEventID, bornAt: now)
+        }
         guard !snapshots.isEmpty else { return }
+        if part == .head && nextPhraseGesture != nil {
+            // A successful phrase begins a new head group. Any head still on
+            // screen belongs to an older event and must not draw underneath it.
+            compositions.removeAll {
+                $0.part == .head && now < $0.endAt
+            }
+        }
         let endAt = snapshots.reduce(now) { latest, snapshot in
             max(
                 latest,
@@ -194,9 +243,12 @@ struct HeiziVisualState {
                 part: part,
                 bornAt: now,
                 endAt: endAt,
+                caret: caret,
                 canvas: canvas,
                 gentle: gentle,
-                layers: snapshots
+                layers: snapshots,
+                phraseGesture: nextPhraseGesture,
+                headEventID: nextHeadEventID
             )
         )
         trimCompositions(for: part)
@@ -256,6 +308,7 @@ struct HeiziVisualState {
         paws.removeAll()
         peek = nil
         compositions.removeAll()
+        headEventBornAt.removeAll()
     }
 
     func isAnimating(at now: TimeInterval) -> Bool {
@@ -375,8 +428,40 @@ struct HeiziVisualState {
 
         let age = max(0, now - startsAt)
         let progress = min(max(age / duration, 0), 1)
-        let offset = snapshot.layer.path.offset(at: progress)
-        let scale = Self.effectScale(
+        let offset = snapshot.layer.path.offset(
+            at: snapshot.layer.positionEasing.parameter(at: progress)
+        )
+        let phraseGesture = composition.part == .head
+            ? composition.phraseGesture
+            : nil
+        let gestureOffset = phraseGesture == .nod
+            ? Self.nodOffset(
+                progress: progress,
+                height: snapshot.baseFrame.height
+            )
+            : 0
+        let legacySafeBottom = phraseGesture == .nod
+            ? min(
+                composition.canvas.maxY,
+                composition.caret.y - 6
+            )
+            : snapshot.baseFrame.maxY
+        let customScale = snapshot.layer.scaleKeyframes.flatMap {
+            MotionKeyframe.value(at: progress, in: $0)
+        }
+        let safeBottom = customScale == nil ? legacySafeBottom : min(
+            legacySafeBottom,
+            composition.caret.y - (composition.part == .head ? 6 : 2)
+        )
+        // Translation alone cannot contain a scaled artwork larger than its
+        // available canvas (or the caret-safe region). Cap only custom scales;
+        // keep all legacy frame and scale calculations unchanged.
+        let scale = customScale.map {
+            Self.fittedCustomScale(
+                CGFloat($0), frame: snapshot.baseFrame,
+                canvas: composition.canvas, safeBottom: safeBottom
+            )
+        } ?? Self.effectScale(
             progress: progress,
             age: age,
             part: composition.part,
@@ -385,20 +470,30 @@ struct HeiziVisualState {
         let frame = Self.clamped(
             snapshot.baseFrame.offsetBy(
                 dx: CGFloat(offset.x),
-                dy: CGFloat(offset.y)
+                dy: CGFloat(offset.y) + gestureOffset
             ),
             in: composition.canvas,
             scale: scale,
-            safeBottom: snapshot.baseFrame.maxY
+            safeBottom: safeBottom,
+            useActualScale: customScale != nil
         )
         let opacity = Self.effectOpacity(
             progress: progress,
             age: age,
             duration: duration,
             part: composition.part,
-            effect: snapshot.layer.effect,
+            layer: snapshot.layer,
             gentle: composition.gentle
         )
+        let reveal: CGFloat?
+        switch phraseGesture {
+        case .halfPeek:
+            reveal = Self.halfPeekReveal(at: progress)
+        case .nod:
+            reveal = 1
+        case nil:
+            reveal = nil
+        }
 
         return HeiziRenderedLayer(
             layerID: snapshot.layer.id,
@@ -408,11 +503,14 @@ struct HeiziVisualState {
             scale: scale,
             progress: CGFloat(progress),
             displayPhase: composition.part == .head
-                && snapshot.layer.effect != .classic
+                && (phraseGesture != nil || snapshot.layer.effect != .classic)
                 ? Self.completeHeadDisplayPhase
                 : CGFloat(progress),
             image: snapshot.image,
-            effect: snapshot.layer.effect
+            effect: snapshot.layer.effect,
+            reveal: reveal,
+            usesCustomOpacity: snapshot.layer.opacityKeyframes != nil,
+            phraseGesture: phraseGesture
         )
     }
 
@@ -436,7 +534,9 @@ struct HeiziVisualState {
                 progress: layer.displayPhase,
                 opacity: layer.opacity,
                 image: layer.image,
-                scale: layer.scale
+                scale: layer.scale,
+                reveal: layer.reveal,
+                useRevealOpacity: !layer.usesCustomOpacity
             )
         }
     }
@@ -445,9 +545,18 @@ struct HeiziVisualState {
                                       age: TimeInterval,
                                       duration: TimeInterval,
                                       part: MotionPart,
-                                      effect: MotionEffect,
+                                      layer: MotionLayer,
                                       gentle: Bool) -> CGFloat {
-        switch effect {
+        if let track = layer.opacityKeyframes,
+           let value = MotionKeyframe.value(at: progress, in: track) {
+            // Preserve the light-feedback attenuation relative to a normal
+            // paw without layering the legacy opacity envelope over the track.
+            let gentleMultiplier = gentle && part == .paw
+                ? (layer.effect == .classic ? 0.38 / 0.82 : 0.55)
+                : 1
+            return CGFloat(value * gentleMultiplier)
+        }
+        switch layer.effect {
         case .classic:
             switch part {
             case .paw:
@@ -474,8 +583,10 @@ struct HeiziVisualState {
             return CGFloat(min(fadeIn, fadeOut) * (gentle && part == .paw ? 0.55 : 1))
 
         case .fade:
-            let fadeIn = smoothstep(min(1, progress / 0.22))
-            let fadeOut = smoothstep(min(1, (1 - progress) / 0.32))
+            let fadeIn = layer.fadeInFraction == 0
+                ? 1 : smoothstep(min(1, progress / layer.fadeInFraction))
+            let fadeOut = layer.fadeOutFraction == 0
+                ? 1 : smoothstep(min(1, (1 - progress) / layer.fadeOutFraction))
             return CGFloat(min(fadeIn, fadeOut) * (gentle && part == .paw ? 0.55 : 1))
         }
     }
@@ -508,11 +619,20 @@ struct HeiziVisualState {
         }
     }
 
+    private static func fittedCustomScale(_ scale: CGFloat,
+                                          frame: CGRect,
+                                          canvas: CGRect,
+                                          safeBottom: CGFloat) -> CGFloat {
+        let availableHeight = max(0, min(canvas.maxY, safeBottom) - canvas.minY)
+        return max(0, min(scale, canvas.width / frame.width, availableHeight / frame.height))
+    }
+
     private static func clamped(_ frame: CGRect,
                                 in canvas: CGRect,
                                 scale: CGFloat,
-                                safeBottom: CGFloat) -> CGRect {
-        let safeScale = max(1, scale)
+                                safeBottom: CGFloat,
+                                useActualScale: Bool = false) -> CGRect {
+        let safeScale = useActualScale ? scale : max(1, scale)
         let scaledWidth = frame.width * safeScale
         let scaledHeight = frame.height * safeScale
         let halfWidth = scaledWidth / 2
@@ -542,6 +662,26 @@ struct HeiziVisualState {
     private static func smoothstep(_ value: Double) -> Double {
         let clamped = min(max(value, 0), 1)
         return clamped * clamped * (3 - 2 * clamped)
+    }
+
+    private static func halfPeekReveal(at progress: Double) -> CGFloat {
+        let phase = CGFloat(min(max(progress, 0), 1))
+        let riseEnd: CGFloat = 0.20
+        let holdEnd: CGFloat = 0.74
+        if phase < riseEnd {
+            return 0.5 * smoothstep(CGFloat(phase / riseEnd))
+        }
+        if phase <= holdEnd {
+            return 0.5
+        }
+        let retractProgress = (phase - holdEnd) / (1 - holdEnd)
+        return 0.5 * (1 - smoothstep(CGFloat(retractProgress)))
+    }
+
+    private static func nodOffset(progress: Double,
+                                  height: CGFloat) -> CGFloat {
+        let amplitude = min(8, max(4, height * 0.12))
+        return amplitude * CGFloat(sin(Double.pi * min(max(progress, 0), 1)))
     }
 
     private static func clampedDelay(_ delay: Double) -> TimeInterval {
@@ -575,6 +715,70 @@ struct HeiziVisualState {
             excess -= 1
             return true
         }
+    }
+
+    private func activePhraseCompositionIndex(at now: TimeInterval) -> Int? {
+        compositions.indices.reversed().first { index in
+            let composition = compositions[index]
+            return composition.part == .head
+                && composition.phraseGesture != nil
+                && now < composition.endAt
+        }
+    }
+
+    private mutating func upgradeHeadComposition(
+        eventID: UInt64,
+        phraseGesture: PianoPhraseGesture?,
+        now: TimeInterval
+    ) {
+        guard let index = compositions.firstIndex(where: {
+            $0.part == .head
+                && $0.headEventID == eventID
+                && now < $0.endAt
+        }) else {
+            return
+        }
+
+        let existing = compositions[index].phraseGesture
+        let merged: PianoPhraseGesture?
+        switch (existing, phraseGesture) {
+        case (nil, let next):
+            merged = next
+        case (.halfPeek, .nod):
+            merged = .nod
+        case (let current, _):
+            merged = current
+        }
+        if merged != nil {
+            // Upgrading the event replaces any other active ordinary heads.
+            // Keep this event's original composition so its timeline does not
+            // restart, then apply the merged gesture in place.
+            compositions.removeAll {
+                $0.part == .head
+                    && now < $0.endAt
+                    && $0.headEventID != eventID
+            }
+        }
+        guard let currentIndex = compositions.firstIndex(where: {
+            $0.part == .head
+                && $0.headEventID == eventID
+                && now < $0.endAt
+        }) else {
+            return
+        }
+        compositions[currentIndex].phraseGesture = merged
+    }
+
+    private mutating func rememberHeadEvent(
+        _ eventID: UInt64,
+        bornAt: TimeInterval
+    ) {
+        headEventBornAt[eventID] = bornAt
+        guard headEventBornAt.count > maximumRememberedHeadEventCount,
+              let oldest = headEventBornAt.min(by: { $0.value < $1.value }) else {
+            return
+        }
+        headEventBornAt.removeValue(forKey: oldest.key)
     }
 }
 

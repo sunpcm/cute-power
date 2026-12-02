@@ -108,7 +108,9 @@ enum HeiziArtwork {
                          progress: CGFloat,
                          opacity: CGFloat,
                          image: CGImage? = nil,
-                         scale: CGFloat = 1) {
+                         scale: CGFloat = 1,
+                         reveal: CGFloat? = nil,
+                         useRevealOpacity: Bool = true) {
         let alpha = clamped(opacity)
         let phase = clamped(progress)
         let artworkScale = max(0, scale)
@@ -117,7 +119,7 @@ enum HeiziArtwork {
 
         let enter = smoothstep(clamped(phase / 0.28))
         let exit = smoothstep(clamped((phase - 0.76) / 0.24))
-        let visible = min(enter, 1 - exit)
+        let visible = reveal.map(clamped) ?? min(enter, 1 - exit)
         guard visible > 0 else { return }
 
         ctx.saveGState()
@@ -139,7 +141,9 @@ enum HeiziArtwork {
                 center: imageCenter,
                 size: rect.size,
                 rotation: 0,
-                opacity: alpha * visible,
+                // The classic reveal still controls position/clipping, but
+                // its implicit alpha envelope must not multiply a custom track.
+                opacity: reveal == nil && useRevealOpacity ? alpha * visible : alpha,
                 clip: rect
             )
             return
@@ -152,7 +156,7 @@ enum HeiziArtwork {
         let blinkPulse = max(0, 1 - abs(phase - 0.56) / 0.065)
         let eyeOpen = 1 - smoothstep(blinkPulse) * 0.88
         let bob = sin(phase * .pi * 5) * radius * 0.025 * visible
-        let hiddenShift = faceSize * 1.16
+        let hiddenShift = faceSize * (reveal == nil ? 1.16 : 0.88)
         let center = CGPoint(
             x: rect.maxX - radius * 0.88 + (1 - visible) * hiddenShift,
             y: rect.minY + radius * 0.92 + (1 - visible) * faceSize * 0.26 + bob

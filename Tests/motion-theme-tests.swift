@@ -10,6 +10,14 @@ enum MotionThemeTests {
         let data: Data
     }
 
+    private struct ThemeFixture {
+        let url: URL
+        let settings: MotionSettings
+        let layerIDs: [UUID]
+        let imageNames: [String]
+        let imageSizes: [(width: Int, height: Int)]
+    }
+
     static func main() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("cute-power-theme-tests-\(UUID().uuidString)")
@@ -17,10 +25,13 @@ enum MotionThemeTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         try testLayerSettingsAndCompatibility(in: root)
+        try testLayerExtensionCompatibilityAndValidation(in: root)
+        try testCurveThemeCompatibilityAndAtomicRejection(in: root)
         try testDefaultsAndSettingsPersistence(in: root)
         try testImagePersistenceAndUpdates(in: root)
         try testMultiLayerImagesAndCleanup(in: root)
         try testPortableExportImport(in: root)
+        try testPreviousThemeBackupAndRestore(in: root)
         try testVersionOneMigration(in: root)
         try testImportValidationAndRollback(in: root)
         try testCorruptLocalStateFallsBack(in: root)
@@ -136,6 +147,350 @@ enum MotionThemeTests {
         let firstRandom = MotionLayer(part: .paw)
         let secondRandom = MotionLayer(part: .paw)
         require(firstRandom.id != secondRandom.id, "new part layers receive independent IDs")
+    }
+
+    private static func testLayerExtensionCompatibilityAndValidation(in root: URL) throws {
+        let defaults = MotionSettings()
+        for part in MotionPart.allCases {
+            for layer in defaults.layers(for: part) + [MotionLayer(part: part)] {
+                require(layer.appearanceProbability == 1, "default probability")
+                require(layer.fadeInFraction == 0.22 && layer.fadeOutFraction == 0.32,
+                        "default fade fractions")
+            }
+        }
+
+        let fixture = try makeThemeFixture(named: "extension-v2", in: root, pawSize: 25)
+        let directory = root.appendingPathComponent("extension-store", isDirectory: true)
+        let store = MotionThemeStore(directory: directory)
+        try store.importTheme(from: fixture.url)
+        try requireTheme(store, matches: fixture, "extended v2")
+        let oldURL = root.appendingPathComponent("legacy-v2.cutepower")
+        let keys = ["appearanceProbability", "fadeInFraction", "fadeOutFraction"]
+        func stripExtensions(_ document: inout [String: Any]) {
+            var settings = document["settings"] as! [String: Any]
+            var groups = settings["layers"] as! [String: [[String: Any]]]
+            for part in MotionPart.allCases {
+                for index in groups[part.rawValue]!.indices {
+                    for key in keys { groups[part.rawValue]![index].removeValue(forKey: key) }
+                }
+            }
+            settings["layers"] = groups
+            document["settings"] = settings
+        }
+        try mutateJSON(at: fixture.url, to: oldURL, mutation: stripExtensions)
+        try store.importTheme(from: oldURL)
+        var legacyExpected = fixture.settings
+        for part in MotionPart.allCases {
+            var layers = legacyExpected.layers(for: part)
+            for index in layers.indices {
+                layers[index].appearanceProbability = 1
+                layers[index].fadeInFraction = 0.22
+                layers[index].fadeOutFraction = 0.32
+                require(store.imageName(for: layers[index].id) != nil, "legacy v2 retains images")
+            }
+            legacyExpected.setLayers(layers, for: part)
+        }
+        require(store.settings == legacyExpected, "missing v2 fields default independently")
+        let stateURL = directory.appendingPathComponent("state.json")
+        let originalManifest = try Data(contentsOf: stateURL)
+        let imagesDirectory = directory.appendingPathComponent("images", isDirectory: true)
+        let originalImages = try storedImageContents(in: imagesDirectory)
+
+        let invalidCases: [(String, Any, MotionThemeError)] = [
+            ("appearanceProbability", -0.001, .invalidSettings),
+            ("appearanceProbability", 1.001, .invalidSettings),
+            ("fadeInFraction", -0.001, .invalidSettings),
+            ("fadeOutFraction", 1.001, .invalidSettings),
+            ("fadeInFraction", 0.99, .invalidSettings),
+            ("fadeOutFraction", "0.3", .invalidTheme),
+            ("appearanceProbability", NSNull(), .invalidTheme),
+        ]
+        for (index, item) in invalidCases.enumerated() {
+            let badURL = root.appendingPathComponent("bad-extension-\(index).cutepower")
+            try mutateJSON(at: oldURL, to: badURL) { document in
+                var settings = document["settings"] as! [String: Any]
+                var groups = settings["layers"] as! [String: [[String: Any]]]
+                groups["paw"]![0][item.0] = item.1
+                settings["layers"] = groups
+                document["settings"] = settings
+            }
+            expect(item.2, "invalid extension \(index)") { try store.importTheme(from: badURL) }
+            require(store.settings == legacyExpected, "invalid import preserves settings")
+            let manifest = try Data(contentsOf: stateURL)
+            let images = try storedImageContents(in: imagesDirectory)
+            require(manifest == originalManifest && images == originalImages,
+                    "invalid import preserves both snapshots and image files")
+        }
+
+        let restarted = MotionThemeStore(directory: directory)
+        try restarted.restorePreviousTheme()
+        try requireTheme(restarted, matches: fixture, "restored extended v2")
+        let reopened = MotionThemeStore(directory: directory)
+        try requireTheme(reopened, matches: fixture, "persisted restored extension")
+        try reopened.importTheme(from: oldURL)
+        try mutateJSON(at: stateURL, to: stateURL) { document in
+            stripExtensions(&document)
+            var previous = document["previousTheme"] as! [String: Any]
+            stripExtensions(&previous)
+            document["previousTheme"] = previous
+        }
+        let legacyRestart = MotionThemeStore(directory: directory)
+        require(legacyRestart.settings == legacyExpected, "legacy v2 persisted settings")
+        try legacyRestart.restorePreviousTheme()
+        require(legacyRestart.settings == legacyExpected, "legacy v2 previous snapshot defaults")
+        for id in fixture.layerIDs {
+            require(legacyRestart.imageName(for: id) != nil, "legacy snapshot retains layer image")
+        }
+
+        var boundary = defaults
+        var paw = boundary.layers(for: .paw)
+        paw[0].appearanceProbability = 0
+        paw[0].fadeInFraction = 1
+        paw[0].fadeOutFraction = 0
+        boundary.setLayers(paw, for: .paw)
+        _ = try boundary.validated()
+        paw[0].fadeInFraction = 0.5
+        paw[0].fadeOutFraction = 0.5.nextUp.nextUp
+        boundary.setLayers(paw, for: .paw)
+        _ = try boundary.validated()
+        paw[0].fadeOutFraction = 0.500001
+        boundary.setLayers(paw, for: .paw)
+        expect(.invalidSettings, "combined fade exceeds tolerance") { _ = try boundary.validated() }
+        for key in [\MotionLayer.appearanceProbability, \MotionLayer.fadeInFraction,
+                    \MotionLayer.fadeOutFraction] {
+            for invalid in [Double.nan, .infinity, -.infinity] {
+                paw = defaults.layers(for: .paw)
+                paw[0][keyPath: key] = invalid
+                boundary.setLayers(paw, for: .paw)
+                expect(.invalidSettings, "non-finite extension") { _ = try boundary.validated() }
+            }
+        }
+    }
+
+    private static func testCurveThemeCompatibilityAndAtomicRejection(in root: URL) throws {
+        let legacy = try makeThemeFixture(named: "curves-legacy", in: root, pawSize: 25)
+        let incoming = try makeThemeFixture(named: "curves-incoming", in: root, pawSize: 31)
+        let directory = root.appendingPathComponent("curves-store", isDirectory: true)
+        let store = MotionThemeStore(directory: directory)
+        let keys = ["opacityKeyframes", "scaleKeyframes", "positionEasing"]
+
+        func version(at url: URL) throws -> Int {
+            let document = try requireValue(
+                JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+                "read exported theme document"
+            )
+            return try requireValue(document["version"] as? Int, "exported theme version")
+        }
+
+        func mutateLayers(_ document: inout [String: Any],
+                          _ change: (inout [String: [[String: Any]]]) -> Void) {
+            var settings = document["settings"] as! [String: Any]
+            var groups = settings["layers"] as! [String: [[String: Any]]]
+            change(&groups)
+            settings["layers"] = groups
+            document["settings"] = settings
+        }
+
+        func points(_ values: [(Double, Double)]) -> [MotionKeyframe] {
+            values.map { MotionKeyframe(time: $0.0, value: $0.1) }
+        }
+        func jsonPoints(_ values: [(Double, Double)]) -> [[String: Double]] {
+            values.map { ["time": $0.0, "value": $0.1] }
+        }
+
+        let opacity = points([(0, 0), (0.2, 0.8), (0.65, 0.35), (1, 1)])
+        let scale = points([(0, 2), (0.35, 0), (0.8, 1.6), (1, 0.4)])
+        let plainVersion = try version(at: legacy.url)
+        require(plainVersion == 2, "a theme without curve overrides still exports as v2")
+        let missingURL = root.appendingPathComponent("curve-keys-absent.cutepower")
+        try mutateJSON(at: legacy.url, to: missingURL) { document in
+            mutateLayers(&document) { groups in
+                for part in MotionPart.allCases {
+                    for index in groups[part.rawValue]!.indices {
+                        for key in keys { groups[part.rawValue]![index].removeValue(forKey: key) }
+                    }
+                }
+            }
+        }
+        try store.importTheme(from: missingURL)
+        try requireTheme(store, matches: legacy, "legacy v2 missing curve keys")
+        for part in MotionPart.allCases {
+            for layer in store.settings.layers(for: part) + [MotionLayer(part: part)] {
+                require(layer.opacityKeyframes == nil && layer.scaleKeyframes == nil
+                        && layer.positionEasing == .linear, "missing fields preserve legacy behavior")
+            }
+        }
+
+        // Exercise each feature independently: no extra channel is required to trigger v3.
+        let exportURL = root.appendingPathComponent("curves-roundtrip.cutepower")
+        for feature in 0..<3 {
+            var settings = legacy.settings
+            var layers = settings.layers(for: .paw)
+            switch feature {
+            case 0: layers[0].opacityKeyframes = opacity
+            case 1: layers[0].scaleKeyframes = scale
+            default: layers[0].positionEasing = .easeOut
+            }
+            settings.setLayers(layers, for: .paw)
+            try store.update(settings)
+            try store.exportTheme(to: exportURL)
+            let exported = try version(at: exportURL)
+            require(exported == 3, "each custom channel independently requires v3: \(feature)")
+            let restarted = MotionThemeStore(directory: directory)
+            require(restarted.settings == settings, "individual channel survives restart")
+        }
+        try store.update(legacy.settings)
+        try store.exportTheme(to: exportURL)
+        let clearedVersion = try version(at: exportURL)
+        require(clearedVersion == 2, "disabling all overrides restores ordinary v2 export")
+
+        // Hand-authored v3, not just a round trip through the same encoder.
+        let v3URL = root.appendingPathComponent("curves-handwritten-v3.cutepower")
+        try mutateJSON(at: incoming.url, to: v3URL) { document in
+            document["version"] = 3
+            mutateLayers(&document) { groups in
+                groups["paw"]![0]["opacityKeyframes"] = jsonPoints([(0, 0), (0.2, 0.8), (0.65, 0.35), (1, 1)])
+                groups["paw"]![0]["positionEasing"] = "easeIn"
+                groups["paw"]![1]["scaleKeyframes"] = jsonPoints([(0, 2), (0.35, 0), (0.8, 1.6), (1, 0.4)])
+                groups["paw"]![1]["positionEasing"] = "easeOut"
+                groups["head"]![0]["opacityKeyframes"] = groups["paw"]![0]["opacityKeyframes"]
+                groups["head"]![0]["scaleKeyframes"] = groups["paw"]![1]["scaleKeyframes"]
+                groups["head"]![0]["positionEasing"] = "easeInOut"
+            }
+        }
+        var expected = incoming.settings
+        var paws = expected.layers(for: .paw)
+        paws[0].opacityKeyframes = opacity
+        paws[0].positionEasing = .easeIn
+        paws[1].scaleKeyframes = scale
+        paws[1].positionEasing = .easeOut
+        expected.setLayers(paws, for: .paw)
+        var heads = expected.layers(for: .head)
+        heads[0].opacityKeyframes = opacity
+        heads[0].scaleKeyframes = scale
+        heads[0].positionEasing = .easeInOut
+        expected.setLayers(heads, for: .head)
+        let custom = ThemeFixture(url: v3URL, settings: expected, layerIDs: incoming.layerIDs,
+                                  imageNames: incoming.imageNames, imageSizes: incoming.imageSizes)
+        try store.importTheme(from: v3URL)
+        try requireTheme(store, matches: custom, "hand-authored v3")
+        try store.exportTheme(to: exportURL)
+        let v3Version = try version(at: exportURL)
+        require(v3Version == 3, "combined custom channels export v3")
+        let copy = MotionThemeStore(directory: root.appendingPathComponent("curves-copy"))
+        try copy.importTheme(from: exportURL)
+        try requireTheme(copy, matches: custom, "round trip through v3 exporter")
+        let reopened = MotionThemeStore(directory: directory)
+        try requireTheme(reopened, matches: custom, "v3 current theme after restart")
+        try reopened.restorePreviousTheme()
+        try requireTheme(reopened, matches: legacy, "v2 snapshot under v3 current theme")
+
+        // Reverse direction: current v2, previous v3, also with distinct images.
+        try reopened.importTheme(from: v3URL)
+        try reopened.importTheme(from: missingURL)
+        let mixed = MotionThemeStore(directory: directory)
+        try requireTheme(mixed, matches: legacy, "v2 current theme under v3 snapshot")
+        require(mixed.canRestorePreviousTheme, "v3 snapshot survives restart")
+        let stateURL = directory.appendingPathComponent("state.json")
+        let imagesURL = directory.appendingPathComponent("images", isDirectory: true)
+        let savedManifest = try Data(contentsOf: stateURL)
+        let savedImages = try storedImageContents(in: imagesURL)
+
+        func requireUnchanged(_ label: String) throws {
+            try requireTheme(mixed, matches: legacy, label)
+            require(mixed.canRestorePreviousTheme, "\(label): preserves previous snapshot")
+            let manifest = try Data(contentsOf: stateURL)
+            let images = try storedImageContents(in: imagesURL)
+            require(manifest == savedManifest && images == savedImages,
+                    "\(label): no manifest/image writes or cleanup on rejection")
+        }
+
+        // Direct settings validation/update additionally covers non-JSON finite requirements.
+        for key in [\MotionLayer.opacityKeyframes, \MotionLayer.scaleKeyframes] {
+            let maximum = key == \MotionLayer.opacityKeyframes ? 1.0 : 2.0
+            let valid = points([(0, 0), (0.2, maximum), (0.7, 0), (1, maximum)])
+            var badCurves: [[MotionKeyframe]] = [
+                [], Array(valid.prefix(3)), valid + [MotionKeyframe(time: 1, value: 0)],
+                points([(0.01, 0), (0.2, maximum), (0.7, 0), (1, maximum)]),
+                points([(0, 0), (0.2, maximum), (0.7, 0), (0.99, maximum)]),
+                points([(0, 0), (0.7, maximum), (0.2, 0), (1, maximum)]),
+                points([(0, 0), (0.2, maximum), (0.2, 0), (1, maximum)]),
+                points([(0, 0), (0, maximum), (0.7, 0), (1, maximum)]),
+                points([(0, 0), (0.2, maximum), (1, 0), (1, maximum)]),
+                points([(0, 0), (-0.01, maximum), (0.7, 0), (1, maximum)]),
+                points([(0, 0), (0.2, maximum), (1.01, 0), (1, maximum)]),
+                points([(0, -0.001), (0.2, maximum), (0.7, 0), (1, maximum)]),
+                points([(0, 0), (0.2, maximum + 0.001), (0.7, 0), (1, maximum)]),
+            ]
+            for invalid in [Double.nan, .infinity, -.infinity] {
+                var badTime = valid; badTime[1].time = invalid
+                var badValue = valid; badValue[2].value = invalid
+                badCurves.append(contentsOf: [badTime, badValue])
+            }
+            var boundary = legacy.settings
+            var group = boundary.layers(for: .head)
+            group[1][keyPath: key] = valid
+            boundary.setLayers(group, for: .head)
+            _ = try boundary.validated()
+            for (index, curve) in badCurves.enumerated() {
+                var invalid = boundary
+                group[1][keyPath: key] = curve
+                invalid.setLayers(group, for: .head)
+                expect(.invalidSettings, "invalid direct curve \(index)") { _ = try invalid.validated() }
+                expect(.invalidSettings, "invalid update curve \(index)") { try mixed.update(invalid) }
+                try requireUnchanged("invalid curve update \(index)")
+            }
+        }
+
+        // Malformed portable payloads must reject atomically, even in a later head layer.
+        for (key, maximum) in [("opacityKeyframes", 1.0), ("scaleKeyframes", 2.0)] {
+            let valid = jsonPoints([(0, 0), (0.2, maximum), (0.7, 0), (1, maximum)])
+            let cases: [Any] = [
+                [], Array(valid.prefix(3)), valid + [["time": 1, "value": 0]],
+                jsonPoints([(0.01, 0), (0.2, maximum), (0.7, 0), (1, maximum)]),
+                jsonPoints([(0, 0), (0.2, maximum), (0.7, 0), (0.99, maximum)]),
+                jsonPoints([(0, 0), (0.7, maximum), (0.2, 0), (1, maximum)]),
+                jsonPoints([(0, 0), (0.2, maximum), (0.2, 0), (1, maximum)]),
+                jsonPoints([(0, 0), (0, maximum), (0.7, 0), (1, maximum)]),
+                jsonPoints([(0, 0), (0.2, maximum), (1, 0), (1, maximum)]),
+                jsonPoints([(0, 0), (0.2, -0.001), (0.7, 0), (1, maximum)]),
+                jsonPoints([(0, 0), (0.2, maximum + 0.001), (0.7, 0), (1, maximum)]),
+                "not an array", [["time": 0], ["time": 0.2, "value": maximum],
+                                 ["time": 0.7, "value": 0], ["time": 1, "value": maximum]],
+                [["time": 0, "value": 0], ["time": "0.2", "value": maximum],
+                 ["time": 0.7, "value": 0], ["time": 1, "value": maximum]]
+            ]
+            for (index, value) in cases.enumerated() {
+                let badURL = root.appendingPathComponent("invalid-curve.cutepower")
+                try mutateJSON(at: v3URL, to: badURL) { document in
+                    mutateLayers(&document) { $0["head"]![1][key] = value }
+                }
+                do {
+                    try mixed.importTheme(from: badURL)
+                    fail("accepted invalid portable \(key) \(index)")
+                } catch let error as MotionThemeError {
+                    require(error.errorDescription == MotionThemeError.invalidSettings.errorDescription
+                            || error.errorDescription == MotionThemeError.invalidTheme.errorDescription,
+                            "invalid portable field reports validation/decoding error")
+                }
+                try requireUnchanged("invalid portable \(key) \(index)")
+            }
+        }
+        for value in ["ease-in", 2, NSNull()] as [Any] {
+            let badURL = root.appendingPathComponent("invalid-easing.cutepower")
+            try mutateJSON(at: v3URL, to: badURL) { document in
+                mutateLayers(&document) { $0["head"]![1]["positionEasing"] = value }
+            }
+            expect(.invalidTheme, "malformed position easing") { try mixed.importTheme(from: badURL) }
+            try requireUnchanged("invalid position easing")
+        }
+
+        let final = MotionThemeStore(directory: directory)
+        try final.restorePreviousTheme()
+        try requireTheme(final, matches: custom, "v3 snapshot restored after all rejections")
+        let finalRestart = MotionThemeStore(directory: directory)
+        try requireTheme(finalRestart, matches: custom, "restored v3 survives restart")
+        require(!finalRestart.canRestorePreviousTheme, "v3 restore remains one-shot")
     }
 
     private static func testDefaultsAndSettingsPersistence(in root: URL) throws {
@@ -521,6 +876,371 @@ enum MotionThemeTests {
         }
     }
 
+    private static func testPreviousThemeBackupAndRestore(in root: URL) throws {
+        let themeA = try makeThemeFixture(named: "backup-a", in: root, pawSize: 21)
+        let themeB = try makeThemeFixture(named: "backup-b", in: root, pawSize: 35)
+        let themeC = try makeThemeFixture(named: "backup-c", in: root, pawSize: 49)
+        let directory = root.appendingPathComponent("previous-theme-store", isDirectory: true)
+        let store = MotionThemeStore(directory: directory)
+        let imagesDirectory = directory.appendingPathComponent("images", isDirectory: true)
+
+        require(!store.canRestorePreviousTheme, "new store has no previous theme")
+        expect(.noPreviousTheme, "restore requires an imported previous theme") {
+            try store.restorePreviousTheme()
+        }
+
+        try store.importTheme(from: themeA.url)
+        require(store.settings == themeA.settings, "first import becomes current")
+        require(store.canRestorePreviousTheme,
+                "first import retains the complete default theme")
+        try store.restorePreviousTheme()
+        require(store.settings == MotionSettings(), "first import can restore default settings")
+        require(store.image(for: .paw) == nil && store.image(for: .head) == nil,
+                "first import can restore the default theme without images")
+        require(!store.canRestorePreviousTheme,
+                "restoring the first prior theme consumes it")
+
+        try store.importTheme(from: themeA.url)
+        try store.importTheme(from: themeB.url)
+        require(store.settings == themeB.settings, "second import becomes current")
+        require(store.canRestorePreviousTheme, "successful import retains the prior complete theme")
+        let imagesAfterSecondImport = try storedImageContents(in: imagesDirectory)
+        require(imagesAfterSecondImport.count == 8,
+                "current and previous themes retain all eight image files")
+
+        let restartedAfterB = MotionThemeStore(directory: directory)
+        require(restartedAfterB.settings == themeB.settings,
+                "current imported theme survives restart")
+        require(restartedAfterB.canRestorePreviousTheme,
+                "previous theme availability survives restart")
+        try restartedAfterB.restorePreviousTheme()
+        try requireTheme(restartedAfterB, matches: themeA, "restarted previous theme")
+        require(!restartedAfterB.canRestorePreviousTheme,
+                "restore consumes the previous theme")
+        let imagesAfterRestore = try storedImageContents(in: imagesDirectory)
+        require(imagesAfterRestore.count == 4,
+                "restore removes the displaced current theme images")
+        expect(.noPreviousTheme, "previous theme can only be restored once") {
+            try restartedAfterB.restorePreviousTheme()
+        }
+        let restartedAfterRestore = MotionThemeStore(directory: directory)
+        try requireTheme(restartedAfterRestore, matches: themeA, "restored theme after restart")
+        require(!restartedAfterRestore.canRestorePreviousTheme,
+                "consumed backup stays consumed after restart")
+
+        try restartedAfterRestore.importTheme(from: themeB.url)
+        try restartedAfterRestore.importTheme(from: themeC.url)
+        require(restartedAfterRestore.settings == themeC.settings,
+                "last consecutive import becomes current")
+        require(restartedAfterRestore.canRestorePreviousTheme,
+                "consecutive imports keep one previous theme")
+        let imagesAfterConsecutiveImports = try storedImageContents(in: imagesDirectory)
+        require(imagesAfterConsecutiveImports.count == 8,
+                "consecutive imports recycle images beyond the latest backup")
+
+        let restartedAfterC = MotionThemeStore(directory: directory)
+        require(restartedAfterC.settings == themeC.settings,
+                "latest consecutive import survives restart")
+        require(restartedAfterC.canRestorePreviousTheme,
+                "latest previous theme survives restart")
+        try restartedAfterC.restorePreviousTheme()
+        try requireTheme(restartedAfterC, matches: themeB, "only the latest previous theme is restored")
+        require(restartedAfterC.settings != themeA.settings,
+                "older backup is not retained after consecutive imports")
+
+        let failureDirectory = root.appendingPathComponent(
+            "previous-theme-failures",
+            isDirectory: true
+        )
+        let failureStore = MotionThemeStore(directory: failureDirectory)
+        try failureStore.importTheme(from: themeA.url)
+        try failureStore.importTheme(from: themeB.url)
+        let failureImagesDirectory = failureDirectory.appendingPathComponent(
+            "images",
+            isDirectory: true
+        )
+        let failureStateURL = failureDirectory.appendingPathComponent("state.json")
+        let savedStateURL = failureDirectory.appendingPathComponent("state.saved.json")
+
+        let invalidURL = root.appendingPathComponent("invalid-backup-import.cutepower")
+        try Data("{invalid".utf8).write(to: invalidURL, options: .atomic)
+        expect(.invalidTheme, "invalid import preserves existing backup") {
+            try failureStore.importTheme(from: invalidURL)
+        }
+        require(failureStore.settings == themeB.settings,
+                "invalid import preserves current theme")
+        require(failureStore.canRestorePreviousTheme,
+                "invalid import preserves existing previous theme")
+
+        let imagesBeforeFailedImport = try storedImageContents(in: failureImagesDirectory)
+        try FileManager.default.moveItem(at: failureStateURL, to: savedStateURL)
+        try FileManager.default.createDirectory(
+            at: failureStateURL,
+            withIntermediateDirectories: false
+        )
+        expect(.writeFailed, "failed import state commit keeps editable state") {
+            try failureStore.importTheme(from: themeC.url)
+        }
+        require(failureStore.settings == themeB.settings,
+                "failed import state commit preserves current theme")
+        require(failureStore.canRestorePreviousTheme,
+                "failed import state commit preserves previous theme")
+        let imagesAfterFailedImport = try storedImageContents(in: failureImagesDirectory)
+        require(imagesAfterFailedImport == imagesBeforeFailedImport,
+                "failed import state commit reclaims newly written images")
+        try FileManager.default.removeItem(at: failureStateURL)
+        try FileManager.default.moveItem(at: savedStateURL, to: failureStateURL)
+
+        try FileManager.default.moveItem(at: failureStateURL, to: savedStateURL)
+        try FileManager.default.createDirectory(
+            at: failureStateURL,
+            withIntermediateDirectories: false
+        )
+        expect(.writeFailed, "failed restore keeps backup available") {
+            try failureStore.restorePreviousTheme()
+        }
+        require(failureStore.settings == themeB.settings,
+                "failed restore leaves current theme unchanged")
+        require(failureStore.canRestorePreviousTheme,
+                "failed restore leaves previous theme available for retry")
+        try FileManager.default.removeItem(at: failureStateURL)
+        try FileManager.default.moveItem(at: savedStateURL, to: failureStateURL)
+
+        try failureStore.restorePreviousTheme()
+        try requireTheme(failureStore, matches: themeA, "retried previous theme")
+        require(!failureStore.canRestorePreviousTheme,
+                "successful retry consumes the previous theme")
+
+        let corruptBackupDirectory = root.appendingPathComponent(
+            "previous-theme-corrupt-backup",
+            isDirectory: true
+        )
+        let corruptBackupStore = MotionThemeStore(directory: corruptBackupDirectory)
+        try corruptBackupStore.importTheme(from: themeA.url)
+        try corruptBackupStore.importTheme(from: themeB.url)
+        let corruptStateURL = corruptBackupDirectory.appendingPathComponent("state.json")
+        try mutateJSON(at: corruptStateURL, to: corruptStateURL) { document in
+            document["previousTheme"] = "damaged"
+        }
+        let recoveredCurrent = MotionThemeStore(directory: corruptBackupDirectory)
+        try requireTheme(
+            recoveredCurrent,
+            matches: themeB,
+            "damaged backup preserves current theme"
+        )
+        require(!recoveredCurrent.canRestorePreviousTheme,
+                "damaged backup is not offered for restore")
+
+        let runtimeDamageDirectory = root.appendingPathComponent(
+            "previous-theme-runtime-damage",
+            isDirectory: true
+        )
+        let runtimeDamageStore = MotionThemeStore(directory: runtimeDamageDirectory)
+        try runtimeDamageStore.importTheme(from: themeA.url)
+        try runtimeDamageStore.importTheme(from: themeB.url)
+        let runtimeImagesDirectory = runtimeDamageDirectory.appendingPathComponent(
+            "images",
+            isDirectory: true
+        )
+        let runtimeBackupFiles = try previousThemeImageFileNames(
+            in: runtimeDamageDirectory
+        )
+        require(runtimeBackupFiles.count == 4,
+                "runtime damage fixture has four previous image files")
+        let damagedBackupURL = runtimeImagesDirectory.appendingPathComponent(
+            runtimeBackupFiles[0]
+        )
+        let healthyBackupData = try Data(contentsOf: damagedBackupURL)
+        try FileManager.default.removeItem(at: damagedBackupURL)
+        let imagesAfterRuntimeDeletion = try storedImageContents(
+            in: runtimeImagesDirectory
+        )
+
+        expect(.unreadableTheme, "runtime backup image deletion blocks restore") {
+            try runtimeDamageStore.restorePreviousTheme()
+        }
+        try requireTheme(
+            runtimeDamageStore,
+            matches: themeB,
+            "runtime backup image deletion preserves current theme"
+        )
+        require(runtimeDamageStore.canRestorePreviousTheme,
+                "runtime missing-image restore remains retryable")
+        let imagesAfterMissingRestore = try storedImageContents(
+            in: runtimeImagesDirectory
+        )
+        require(imagesAfterMissingRestore == imagesAfterRuntimeDeletion,
+                "failed missing-image restore deletes no current or remaining backup files")
+
+        let restoredWhileMissing = MotionThemeStore(directory: runtimeDamageDirectory)
+        try requireTheme(
+            restoredWhileMissing,
+            matches: themeB,
+            "backup manifest and current theme survive restart while image is missing"
+        )
+        require(restoredWhileMissing.canRestorePreviousTheme,
+                "missing backup image stays retryable after restart")
+
+        var corruptImageData = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        corruptImageData.append(Data(repeating: 0, count: 64))
+        try corruptImageData.write(to: damagedBackupURL, options: .atomic)
+        let imagesAfterRuntimeCorruption = try storedImageContents(
+            in: runtimeImagesDirectory
+        )
+        expect(.unsupportedImage, "runtime backup image corruption blocks restore") {
+            try restoredWhileMissing.restorePreviousTheme()
+        }
+        try requireTheme(
+            restoredWhileMissing,
+            matches: themeB,
+            "runtime corrupt-image restore preserves current theme"
+        )
+        require(restoredWhileMissing.canRestorePreviousTheme,
+                "runtime corrupt-image restore remains retryable")
+        let imagesAfterCorruptRestore = try storedImageContents(
+            in: runtimeImagesDirectory
+        )
+        require(imagesAfterCorruptRestore == imagesAfterRuntimeCorruption,
+                "failed corrupt-image restore deletes no current or backup files")
+
+        try healthyBackupData.write(to: damagedBackupURL, options: .atomic)
+        try restoredWhileMissing.restorePreviousTheme()
+        try requireTheme(
+            restoredWhileMissing,
+            matches: themeA,
+            "repaired backup image restores successfully"
+        )
+        require(!restoredWhileMissing.canRestorePreviousTheme,
+                "successful repair retry consumes the previous theme")
+
+        let importGuardDirectory = root.appendingPathComponent(
+            "previous-theme-import-guard",
+            isDirectory: true
+        )
+        let importGuardStore = MotionThemeStore(directory: importGuardDirectory)
+        try importGuardStore.importTheme(from: themeA.url)
+        try importGuardStore.importTheme(from: themeB.url)
+        let importGuardImagesDirectory = importGuardDirectory.appendingPathComponent(
+            "images",
+            isDirectory: true
+        )
+        let currentFiles = try currentThemeImageFileNames(in: importGuardDirectory)
+        let healthyPreviousFiles = try previousThemeImageFileNames(
+            in: importGuardDirectory
+        )
+        require(currentFiles.count == 4 && healthyPreviousFiles.count == 4,
+                "import guard fixture has current and previous image sets")
+        let damagedCurrentURL = importGuardImagesDirectory.appendingPathComponent(
+            currentFiles[0]
+        )
+        try corruptImageData.write(to: damagedCurrentURL, options: .atomic)
+        let stateURL = importGuardDirectory.appendingPathComponent("state.json")
+        let stateBeforeFailedImport = try Data(contentsOf: stateURL)
+        let imagesBeforeGuardedImport = try storedImageContents(
+            in: importGuardImagesDirectory
+        )
+
+        expect(.unsupportedImage, "damaged current image blocks import") {
+            try importGuardStore.importTheme(from: themeC.url)
+        }
+        try requireTheme(
+            importGuardStore,
+            matches: themeB,
+            "failed import preserves current in-memory theme"
+        )
+        require(importGuardStore.canRestorePreviousTheme,
+                "failed import preserves healthy previous manifest")
+        let stateAfterFailedImport = try Data(contentsOf: stateURL)
+        require(stateAfterFailedImport == stateBeforeFailedImport,
+                "failed import leaves current and previous state manifest unchanged")
+        let imagesAfterGuardedImport = try storedImageContents(
+            in: importGuardImagesDirectory
+        )
+        require(imagesAfterGuardedImport == imagesBeforeGuardedImport,
+                "failed import reclaims new files without deleting current or previous images")
+        requireBackupFilesExist(
+            healthyPreviousFiles,
+            in: importGuardImagesDirectory,
+            "failed import"
+        )
+
+        try importGuardStore.restorePreviousTheme()
+        try requireTheme(
+            importGuardStore,
+            matches: themeA,
+            "healthy previous theme survives failed backup replacement"
+        )
+        requireBackupFilesExist(
+            healthyPreviousFiles,
+            in: importGuardImagesDirectory,
+            "restore after failed import"
+        )
+
+        let cleanupDirectory = root.appendingPathComponent(
+            "previous-theme-cleanup",
+            isDirectory: true
+        )
+        let cleanupStore = MotionThemeStore(directory: cleanupDirectory)
+        try cleanupStore.importTheme(from: themeA.url)
+        try cleanupStore.importTheme(from: themeB.url)
+        let cleanupImagesDirectory = cleanupDirectory.appendingPathComponent(
+            "images",
+            isDirectory: true
+        )
+        let retainedBackupFiles = try previousThemeImageFileNames(in: cleanupDirectory)
+        for fileName in retainedBackupFiles {
+            require(
+                FileManager.default.fileExists(
+                    atPath: cleanupImagesDirectory.appendingPathComponent(fileName).path
+                ),
+                "previous image starts present before cleanup checks"
+            )
+        }
+
+        let replacementURL = root.appendingPathComponent("cleanup-replacement.png")
+        try writeImage(width: 26, height: 13, alpha: true, to: replacementURL, type: "public.png")
+        try cleanupStore.replaceImage(
+            for: themeB.layerIDs[0],
+            with: replacementURL
+        )
+        requireBackupFilesExist(
+            retainedBackupFiles,
+            in: cleanupImagesDirectory,
+            "replace image cleanup"
+        )
+
+        var prunedCurrent = themeB.settings
+        var prunedPawLayers = prunedCurrent.layers(for: .paw)
+        prunedPawLayers.removeAll { $0.id == themeB.layerIDs[1] }
+        prunedCurrent.setLayers(prunedPawLayers, for: .paw)
+        try cleanupStore.update(prunedCurrent)
+        requireBackupFilesExist(
+            retainedBackupFiles,
+            in: cleanupImagesDirectory,
+            "remove layer cleanup"
+        )
+
+        try cleanupStore.restoreImage(for: themeB.layerIDs[2])
+        requireBackupFilesExist(
+            retainedBackupFiles,
+            in: cleanupImagesDirectory,
+            "restore image cleanup"
+        )
+        require(cleanupStore.canRestorePreviousTheme,
+                "current cleanup operations keep the previous manifest")
+
+        try cleanupStore.restorePreviousTheme()
+        try requireTheme(cleanupStore, matches: themeA, "cleanup paths preserve previous theme")
+        requireBackupFilesExist(
+            retainedBackupFiles,
+            in: cleanupImagesDirectory,
+            "restore previous theme cleanup"
+        )
+        let remainingImageNames = try storedImageContents(in: cleanupImagesDirectory).keys.sorted()
+        require(remainingImageNames == retainedBackupFiles.sorted(),
+                "restore removes current-theme files while retaining restored references")
+    }
+
     private static func testVersionOneMigration(in root: URL) throws {
         let directory = root.appendingPathComponent("legacy-state", isDirectory: true)
         let imagesDirectory = directory.appendingPathComponent("images", isDirectory: true)
@@ -739,6 +1459,181 @@ enum MotionThemeTests {
         let restarted = MotionThemeStore(directory: directory)
         require(restarted.settings == MotionSettings(), "corrupt local state falls back to defaults")
         require(restarted.image(for: .paw) == nil, "corrupt local state does not expose an image")
+    }
+
+    private static func makeThemeFixture(
+        named name: String,
+        in root: URL,
+        pawSize: Double
+    ) throws -> ThemeFixture {
+        let layerIDs = (0..<4).map { _ in UUID() }
+        let settings = MotionSettings(
+            layers: [
+                .paw: [
+                    MotionLayer(
+                        id: layerIDs[0],
+                        size: pawSize,
+                        duration: 0.8,
+                        delay: 0,
+                        path: .stationary,
+                        effect: .classic,
+                        appearanceProbability: 0.35,
+                        fadeInFraction: 0.1,
+                        fadeOutFraction: 0.6
+                    ),
+                    MotionLayer(
+                        id: layerIDs[1],
+                        size: pawSize + 7,
+                        duration: 1.1,
+                        delay: 0.3,
+                        path: .arc,
+                        effect: .pop,
+                        appearanceProbability: 0,
+                        fadeInFraction: 0,
+                        fadeOutFraction: 1
+                    ),
+                ],
+                .head: [
+                    MotionLayer(
+                        id: layerIDs[2],
+                        size: 72,
+                        duration: 1.4,
+                        delay: 0.1,
+                        path: .stationary,
+                        effect: .classic
+                    ),
+                    MotionLayer(
+                        id: layerIDs[3],
+                        size: 112,
+                        duration: 1.9,
+                        delay: 0.55,
+                        path: .rise,
+                        effect: .fade,
+                        appearanceProbability: 0.8,
+                        fadeInFraction: 0.55,
+                        fadeOutFraction: 0.45
+                    ),
+                ],
+            ]
+        )
+        let sourceDirectory = root.appendingPathComponent(
+            "\(name)-source",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: sourceDirectory,
+            withIntermediateDirectories: true
+        )
+        let source = MotionThemeStore(directory: sourceDirectory)
+        try source.update(settings)
+
+        let imageNames = (0..<4).map { "\(name)-image-\($0 + 1).png" }
+        let imageSizes = [
+            (width: 20, height: 10),
+            (width: 28, height: 14),
+            (width: 36, height: 24),
+            (width: 44, height: 30),
+        ]
+        for index in layerIDs.indices {
+            let url = root.appendingPathComponent(imageNames[index])
+            try writeImage(
+                width: imageSizes[index].width,
+                height: imageSizes[index].height,
+                alpha: true,
+                to: url,
+                type: "public.png",
+                color: (UInt8(30 + index * 35), UInt8(80 + index * 20), 170)
+            )
+            try source.replaceImage(for: layerIDs[index], with: url)
+            try FileManager.default.removeItem(at: url)
+        }
+
+        let exported = root.appendingPathComponent("\(name).cutepower")
+        try source.exportTheme(to: exported)
+        return ThemeFixture(
+            url: exported,
+            settings: settings,
+            layerIDs: layerIDs,
+            imageNames: imageNames,
+            imageSizes: imageSizes
+        )
+    }
+
+    private static func requireTheme(
+        _ store: MotionThemeStore,
+        matches fixture: ThemeFixture,
+        _ label: String
+    ) throws {
+        require(store.settings == fixture.settings, "\(label): settings match")
+        for index in fixture.layerIDs.indices {
+            require(
+                store.imageName(for: fixture.layerIDs[index]) == fixture.imageNames[index],
+                "\(label): image name \(index + 1) matches"
+            )
+            let image = try requireImage(
+                store.image(for: fixture.layerIDs[index]),
+                "\(label): image \(index + 1) exists"
+            )
+            require(
+                image.width == fixture.imageSizes[index].width
+                    && image.height == fixture.imageSizes[index].height,
+                "\(label): image \(index + 1) dimensions match"
+            )
+        }
+    }
+
+    private static func previousThemeImageFileNames(in directory: URL) throws -> [String] {
+        try stateImageFileNames(in: directory, section: "previousTheme")
+    }
+
+    private static func currentThemeImageFileNames(in directory: URL) throws -> [String] {
+        try stateImageFileNames(in: directory, section: nil)
+    }
+
+    private static func stateImageFileNames(
+        in directory: URL,
+        section: String?
+    ) throws -> [String] {
+        let stateURL = directory.appendingPathComponent("state.json")
+        let document = try requireValue(
+            JSONSerialization.jsonObject(with: Data(contentsOf: stateURL))
+                as? [String: Any],
+            "read state for theme images"
+        )
+        let themeDocument: [String: Any]
+        if let section {
+            themeDocument = try requireValue(
+                document[section] as? [String: Any],
+                "read \(section) theme manifest"
+            )
+        } else {
+            themeDocument = document
+        }
+        let images = try requireValue(
+            themeDocument["images"] as? [[String: Any]],
+            "read theme image records"
+        )
+        return try images.map { image in
+            try requireValue(
+                image["fileName"] as? String,
+                "read theme image file name"
+            )
+        }
+    }
+
+    private static func requireBackupFilesExist(
+        _ fileNames: [String],
+        in imagesDirectory: URL,
+        _ label: String
+    ) {
+        for fileName in fileNames {
+            require(
+                FileManager.default.fileExists(
+                    atPath: imagesDirectory.appendingPathComponent(fileName).path
+                ),
+                "\(label) preserves referenced backup file \(fileName)"
+            )
+        }
     }
 
     private static func writeImage(

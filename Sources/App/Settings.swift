@@ -20,6 +20,7 @@ enum Settings {
         static let colorMode = "colorMode"
         static let fixedColorHex = "fixedColorHex"
         static let shapeMode = "shapeMode"
+        static let pianoMelodyEnabled = "pianoMelodyEnabled"
     }
 
     static var enabled: Bool {
@@ -54,6 +55,11 @@ enum Settings {
     static var shapeMode: ShapeMode {
         get { ShapeMode(rawValue: defaults.string(forKey: Key.shapeMode) ?? "") ?? .dot }
         set { defaults.set(newValue.rawValue, forKey: Key.shapeMode) }
+    }
+
+    static var pianoMelodyEnabled: Bool {
+        get { defaults.object(forKey: Key.pianoMelodyEnabled) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: Key.pianoMelodyEnabled) }
     }
 
     /// 当前风格在 presets 里的下标（菜单勾选状态要用）

@@ -186,6 +186,18 @@ cp Resources/Info.plist "$STAGE/Contents/Info.plist"
 cp Resources/AppIcon.icns "$STAGE/Contents/Resources/AppIcon.icns"
 cp Resources/MenuBarIcon.png Resources/MenuBarIcon@2x.png "$STAGE/Contents/Resources/"
 
+# Keep the portable v2 themes and selectable PNG assets in separate,
+# bundle-relative directories, rather than relying on the checkout or dist.
+for resource in \
+  BuiltInThemes/doublePaw.cutepower \
+  BuiltInThemes/stardust.cutepower \
+  BuiltInThemes/comboFirework.cutepower \
+  BuiltInAssets/玫瑰爪印.png \
+  BuiltInAssets/金色星星.png; do
+  mkdir -p "$STAGE/Contents/Resources/$(dirname "$resource")"
+  cp "Resources/$resource" "$STAGE/Contents/Resources/$resource"
+done
+
 DISPLAY_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$STAGE/Contents/Info.plist")"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE/Contents/Info.plist")"
 EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$STAGE/Contents/Info.plist")"
@@ -194,9 +206,9 @@ BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$STAGE/Cont
 if [[ "$DISPLAY_NAME" != "cute power" \
    || "$BUNDLE_ID" != "io.github.sunpcm.cute-power" \
    || "$EXECUTABLE" != "CutePower" \
-   || "$VERSION" != "0.3.1" \
-   || "$BUILD_NUMBER" != "4" ]]; then
-  echo "错误：App 元数据不符合 cute power 0.3.1 (4) 的版本约定。" >&2
+   || "$VERSION" != "0.4.0" \
+   || "$BUILD_NUMBER" != "10" ]]; then
+  echo "错误：App 元数据不符合 cute power 0.4.0 (10) 的版本约定。" >&2
   exit 1
 fi
 
