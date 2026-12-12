@@ -17,6 +17,11 @@ enum HeiziRuntimeTests {
         testHeadCompositionLifecycleAndBounds()
         testCompositionRetriggerAndMemoryBounds()
         do {
+            try testPNGSequencePlayback()
+        } catch {
+            fail("PNG sequence playback: \(error)")
+        }
+        do {
             try testPianoPhraseRendering()
         } catch {
             fail("piano phrase rendering: \(error)")
@@ -1409,6 +1414,221 @@ enum HeiziRuntimeTests {
         require(!cleared.redraw && !cleared.animating, "a cleared screen is not redrawn again")
     }
 
+    private static func testPNGSequencePlayback() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cute-power-sequence-runtime-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = MotionThemeStore(directory: root.appendingPathComponent("store"))
+        let canvas = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let caret = CGPoint(x: 300, y: 300)
+        var settings = store.settings
+        var paw = settings.layers(for: .paw)[0]
+        paw.duration = 1.25 // Deliberately different from the frame total.
+        paw.delay = 0.25
+        paw.effect = .fade
+        paw.fadeInFraction = 0.2
+        paw.fadeOutFraction = 0.5
+        paw.path = MotionPath(start: MotionPoint(x: 0, y: 0),
+                              control: MotionPoint(x: 20, y: -10),
+                              end: MotionPoint(x: 40, y: -20))
+        paw.scaleKeyframes = [MotionKeyframe(time: 0, value: 0.6),
+                              MotionKeyframe(time: 0.25, value: 0.75),
+                              MotionKeyframe(time: 0.75, value: 1.05),
+                              MotionKeyframe(time: 1, value: 1.2)]
+        settings.setLayers([paw], for: .paw)
+        try store.update(settings)
+        let urls = [0, 1, 2].map { root.appendingPathComponent("frame-\($0).png") }
+        for (index, url) in urls.enumerated() {
+            var rgba: [UInt8] = [0, 0, 0, 180]
+            rgba[index] = 160
+            try writeSolidPNG(width: 24, height: 24, to: url, rgba: rgba)
+        }
+        try store.replaceSequence(for: paw.id, with: urls)
+        let headID = store.settings.layers(for: .head)[0].id
+        try store.replaceSequence(for: headID, with: urls)
+        settings = store.settings
+        var layers = settings.layers(for: .paw)
+        require(layers[0].frames.count == 3, "runtime fixture has three frames")
+        layers[0].frames[1].holdMilliseconds = 200
+        settings.setLayers(layers, for: .paw)
+        var heads = settings.layers(for: .head)
+        heads[0].frames[1].holdMilliseconds = 200
+        heads[0].delay = paw.delay
+        heads[0].effect = .classic
+        settings.setLayers(heads, for: .head)
+        try store.update(settings)
+        for url in urls { try FileManager.default.removeItem(at: url) }
+
+        func sequenceState(gentle: Bool, bornAt: Double = 0) -> HeiziVisualState {
+            var state = HeiziVisualState()
+            state.addComposition(for: .paw, at: caret, in: canvas, gentle: gentle,
+                                 now: bornAt, settings: store.settings, theme: store)
+            return state
+        }
+        func frame(_ state: HeiziVisualState, at time: Double) -> HeiziRenderedLayer {
+            let rendered = state.renderedLayers(at: time)
+            require(rendered.count == 1, "expected exactly one visible sequence at \(time), got \(rendered.count)")
+            return rendered[0]
+        }
+        func color(_ rendered: HeiziRenderedLayer, expected: Int, _ label: String) {
+            guard let image = rendered.image,
+                  let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                          bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                              CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let data = context.data else { fail("\(label): missing drawable sequence image") }
+            context.clear(CGRect(x: 0, y: 0, width: 1, height: 1))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let pixel = data.assumingMemoryBound(to: UInt8.self)
+            require(pixel[expected] > 120 && (170...190).contains(Int(pixel[3])),
+                    "\(label): expected frame channel \(expected), got \(Array(UnsafeBufferPointer(start: pixel, count: 4)))")
+            for index in 0..<3 where index != expected {
+                require(pixel[index] < 20, "\(label): unexpected channel \(index)")
+            }
+        }
+        func close(_ actual: CGFloat, _ expected: CGFloat, _ label: String) {
+            require(abs(actual - expected) < 1e-7, "\(label): expected \(expected), got \(actual)")
+        }
+
+        let start = paw.delay
+        let duration = 0.4
+        // Explicit half-open frame intervals, including exact transitions.
+        let samples: [(Double, Int)] = [
+            (0, 0), (0.050, 0), (0.099999, 0), (0.100, 1), (0.100001, 1),
+            (0.200, 1), (0.299999, 1), (0.300, 2), (0.300001, 2),
+            (0.350, 2), (0.399999, 2)
+        ]
+        for gentle in [false, true] {
+            var state = sequenceState(gentle: gentle)
+            // A static layer with an equal duration is an independent runtime
+            // control for full-segment opacity, scale and position.
+            var referenceSettings = store.settings
+            var referencePaw = referenceSettings.layers(for: .paw)[0]
+            referencePaw.frames = []
+            referencePaw.duration = duration
+            referenceSettings.setLayers([referencePaw], for: .paw)
+            var reference = HeiziVisualState()
+            reference.addComposition(for: .paw, at: caret, in: canvas, gentle: gentle,
+                                     now: 0, settings: referenceSettings)
+            require(state.renderedLayers(at: start - 0.000001).isEmpty &&
+                    state.isAnimating(at: start - 0.000001), "delay precedes first frame")
+            for (elapsed, expected) in samples {
+                let actual = frame(state, at: start + elapsed)
+                let baseline = frame(reference, at: start + elapsed)
+                color(actual, expected: expected, "gentle=\(gentle) elapsed=\(elapsed)")
+                close(actual.progress, CGFloat(elapsed / duration), "sequence progress")
+                close(actual.opacity, baseline.opacity, "full-duration fade envelope")
+                close(actual.scale, baseline.scale, "full-duration scale track")
+                close(actual.frame.midX, baseline.frame.midX, "continuous path X")
+                close(actual.frame.midY, baseline.frame.midY, "continuous path Y")
+            }
+            guard let context = makeRenderContext(width: 800, height: 600),
+                  let data = context.data else { fail("sequence render context") }
+            state.draw(in: context, now: start + 0.2, theme: store)
+            let pixels = data.assumingMemoryBound(to: UInt8.self)
+            var visibleGreenPixels = 0
+            for y in 0..<context.height {
+                for x in 0..<context.width {
+                    let offset = y * context.bytesPerRow + x * 4
+                    if pixels[offset + 3] > 20 && pixels[offset + 1] > 20 &&
+                        pixels[offset + 1] > pixels[offset] &&
+                        pixels[offset + 1] > pixels[offset + 2] {
+                        visibleGreenPixels += 1
+                    }
+                }
+            }
+            require(visibleGreenPixels > 10, "draw uses green frame, not the thumbnail")
+            // Verify fade and movement actually change, not merely match an
+            // accidentally constant control.
+            let early = frame(state, at: start + 0.1)
+            let late = frame(state, at: start + 0.35)
+            require(early.opacity > late.opacity && early.scale < late.scale &&
+                    early.frame.midX < late.frame.midX, "whole-segment fade, scale and path evolve")
+            require(state.renderedLayers(at: start + duration).isEmpty &&
+                    !state.isAnimating(at: start + duration), "sequence ends at total frame time")
+            require(state.renderedLayers(at: start + duration + 0.11).isEmpty, "sequence does not loop")
+            let final = state.advanceFrame(at: start + duration)
+            require(final.redraw && !final.animating && !state.hasArtwork,
+                    "expired sequence requests a single clear")
+            require(!state.advanceFrame(at: start + duration + 0.01).redraw, "idle after clear")
+        }
+
+        // Actual concurrent triggers must have independent clocks, and the
+        // second should begin with frame zero even while the first is active.
+        var overlap = sequenceState(gentle: false)
+        let second = 0.2
+        overlap.addComposition(for: .paw, at: caret, in: canvas, gentle: false,
+                               now: second, settings: store.settings, theme: store)
+        let both = overlap.renderedLayers(at: 0.49).sorted { $0.progress > $1.progress }
+        require(both.count == 2, "two overlapping triggers")
+        color(both[0], expected: 1, "older trigger")
+        color(both[1], expected: 0, "new trigger begins at frame zero")
+        color(frame(overlap, at: 0.68), expected: 1, "second continues after first expires")
+        color(frame(overlap, at: 0.80), expected: 2, "second final frame")
+        require(overlap.renderedLayers(at: second + start + duration).isEmpty,
+                "both triggers expire independently")
+
+        // Classic gentle paw behavior historically shortens static duration;
+        // explicit frame holds must remain 100/200/100 ms.
+        var classic = store.settings
+        var classicPaws = classic.layers(for: .paw)
+        classicPaws[0].effect = .classic
+        classic.setLayers(classicPaws, for: .paw)
+        try store.update(classic)
+        let gentleClassic = sequenceState(gentle: true)
+        for (elapsed, expected) in samples {
+            color(frame(gentleClassic, at: start + elapsed), expected: expected,
+                  "gentle classic preserves frame holds at \(elapsed)")
+        }
+        require(gentleClassic.renderedLayers(at: start + duration).isEmpty,
+                "gentle classic sequence expires at frame total")
+
+        // The pre-existing static classic shortening must still apply.
+        try store.restoreImage(for: paw.id)
+        require(store.settings.layers(for: .paw)[0].frames.isEmpty, "runtime static restore")
+        let staticGentle = sequenceState(gentle: true)
+        let staticFull = sequenceState(gentle: false)
+        require(staticGentle.renderedLayers(at: start + 0.7).count == 1 &&
+                staticGentle.renderedLayers(at: start + 0.9).isEmpty,
+                "gentle static classic keeps original shortened lifetime")
+        require(staticFull.renderedLayers(at: start + 1.24).count == 1 &&
+                staticFull.renderedLayers(at: start + 1.25).isEmpty,
+                "normal static classic keeps configured duration")
+        // Head sequences must preserve the established reveal/display-phase
+        // contract. Compare the actual head renderer against the equivalent
+        // static classic effect or halfPeek gesture, changing only the image
+        // source and replacing the configured duration by the frame total.
+        var headReferenceSettings = store.settings
+        var headReference = headReferenceSettings.layers(for: .head)[0]
+        headReference.frames = []
+        headReference.duration = duration
+        headReferenceSettings.setLayers([headReference], for: .head)
+        for gesture: PianoPhraseGesture? in [nil, .halfPeek] {
+            var animatedHead = HeiziVisualState()
+            animatedHead.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                                        now: 0, settings: store.settings, theme: store,
+                                        phraseGesture: gesture)
+            var staticHead = HeiziVisualState()
+            staticHead.addComposition(for: .head, at: caret, in: canvas, gentle: false,
+                                      now: 0, settings: headReferenceSettings,
+                                      phraseGesture: gesture)
+            for (elapsed, expected) in samples {
+                let actual = frame(animatedHead, at: start + elapsed)
+                let baseline = frame(staticHead, at: start + elapsed)
+                color(actual, expected: expected, "head \(String(describing: gesture)) at \(elapsed)")
+                close(actual.displayPhase, baseline.displayPhase, "head keeps classic/halfPeek phase")
+                require(actual.reveal == baseline.reveal,
+                        "head keeps classic/halfPeek reveal at \(elapsed): expected \(String(describing: baseline.reveal)), got \(String(describing: actual.reveal))")
+                close(actual.opacity, baseline.opacity, "head keeps classic opacity")
+            }
+            require(animatedHead.renderedLayers(at: start + duration).isEmpty,
+                    "head sequence ends at frame total")
+        }
+        print("heizi-runtime-tests: PNG sequence playback PASS")
+    }
+
     private struct PhraseImageTheme {
         let store: MotionThemeStore
         let settings: MotionSettings
@@ -1446,7 +1666,7 @@ enum HeiziRuntimeTests {
         let store = MotionThemeStore(directory: directory)
         try store.update(settings)
         let sourceURL = directory.appendingPathComponent("phrase-head.png")
-        try writeOpaqueRedPNG(width: 96, height: 60, to: sourceURL)
+        try writeSolidPNG(width: 96, height: 60, to: sourceURL)
         try store.replaceImage(for: head.id, with: sourceURL)
         return PhraseImageTheme(
             store: store,
@@ -1455,15 +1675,16 @@ enum HeiziRuntimeTests {
         )
     }
 
-    private static func writeOpaqueRedPNG(
+    private static func writeSolidPNG(
         width: Int,
         height: Int,
-        to url: URL
+        to url: URL,
+        rgba: [UInt8] = [255, 0, 0, 255]
     ) throws {
         var pixels = [UInt8]()
         pixels.reserveCapacity(width * height * 4)
         for _ in 0..<(width * height) {
-            pixels.append(contentsOf: [255, 0, 0, 255])
+            pixels.append(contentsOf: rgba)
         }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let image = CGImage(
@@ -1487,11 +1708,11 @@ enum HeiziRuntimeTests {
                 1,
                 nil
               ) else {
-            throw TestImageError("create opaque red PNG")
+            throw TestImageError("create solid RGBA PNG")
         }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else {
-            throw TestImageError("finalize opaque red PNG")
+            throw TestImageError("finalize solid RGBA PNG")
         }
     }
 

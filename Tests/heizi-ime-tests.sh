@@ -21,10 +21,17 @@ export CLANG_MODULE_CACHE_PATH="$tmp/clang-module-cache"
 export SWIFT_MODULE_CACHE_PATH="$tmp/swift-module-cache"
 
 swiftc -Onone -swift-version 5 \
+  -target "$(uname -m)-apple-macosx12.0" \
   -framework AppKit \
   -o "$tmp/heizi-ime-tests" \
   ../Sources/Core/PhysicalKeyClassifier.swift \
+  ../Sources/Core/MotionThemeStore.swift \
+  ../Sources/Core/BuiltInMotionLibrary.swift \
+  ../Sources/UI/HeiziArtwork.swift \
+  ../Sources/UI/MotionPresetPreviewSession.swift \
+  ../Sources/UI/Trial*.swift \
   ../Sources/UI/HeiziTryWindow.swift \
+  trial-window.swift \
   "$tmp/main.swift"
 
 "$tmp/heizi-ime-tests"

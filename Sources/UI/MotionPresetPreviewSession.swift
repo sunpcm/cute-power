@@ -7,8 +7,11 @@ final class MotionPresetPreviewSession {
 
     private let directory: URL
 
-    init(theme: BuiltInMotionTheme, in bundle: Bundle = .main) throws {
-        let url = try theme.url(in: bundle)
+    convenience init(theme: BuiltInMotionTheme, in bundle: Bundle = .main) throws {
+        try self.init(data: Data(contentsOf: theme.url(in: bundle)))
+    }
+
+    init(data: Data) throws {
         let fileManager = FileManager.default
         let directory = fileManager.temporaryDirectory.appendingPathComponent(
             "cute-power-preset-preview-\(UUID().uuidString)",
@@ -21,7 +24,7 @@ final class MotionPresetPreviewSession {
         )
         do {
             let store = MotionThemeStore(directory: directory)
-            try store.importTheme(from: url)
+            try store.importTheme(data: data, recordPrevious: false)
             self.store = store
             self.directory = directory
         } catch {

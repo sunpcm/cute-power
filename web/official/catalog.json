@@ -1,0 +1,134 @@
+[
+  {
+    "file": "doublePaw.cutepower",
+    "title": "双爪轻跃",
+    "description": "金爪沿弧线跳起，四次里约有一次，玫瑰色的小爪也会跟上。连击时两只黑猫先后探头。",
+    "tags": [
+      "内置",
+      "猫爪",
+      "轻快"
+    ],
+    "featured": true
+  },
+  {
+    "file": "stardust.cutepower",
+    "title": "星屑",
+    "description": "一枚金星飘向左上方，偶尔还有一枚从右侧升起。连击会唤来眨眼的小黑猫。",
+    "tags": [
+      "内置",
+      "星星",
+      "轻盈"
+    ],
+    "featured": true
+  },
+  {
+    "file": "comboFirework.cutepower",
+    "title": "连击小烟花",
+    "description": "平时只留一枚小小的金爪。连击时，三颗金星在黑猫头顶依次绽开。",
+    "tags": [
+      "内置",
+      "星星",
+      "连击"
+    ],
+    "featured": true
+  },
+  {
+    "file": "double-paw.cutepower",
+    "title": "双爪同行",
+    "description": "每次按键都有一金一粉两枚爪印，粉爪晚 80 毫秒出发。适合拆开研究双层路径。",
+    "tags": [
+      "示例",
+      "猫爪",
+      "多图层"
+    ],
+    "featured": false
+  },
+  {
+    "file": "keyframed-star.cutepower",
+    "title": "星星的抛物线",
+    "description": "金星先放大，再沿弧线减速收小。两条四点曲线分别控制透明度和缩放。",
+    "tags": [
+      "示例",
+      "星星",
+      "关键帧"
+    ],
+    "featured": false
+  },
+  {
+    "file": "png-sequence.cutepower",
+    "title": "三帧练习曲",
+    "description": "三张 PNG 依次停留 100、200、100 毫秒。观察同一条路径上帧序、缩放和淡出的配合。",
+    "tags": [
+      "示例",
+      "序列帧",
+      "关键帧"
+    ],
+    "featured": false
+  },
+  {
+    "file": "maple-fox.cutepower",
+    "title": "橡果藏哪了",
+    "description": "一颗橡果划过小弧线，偶尔捎上一片叶子。连击时小狐狸眨眨眼，左右张望。",
+    "tags": [
+      "森林",
+      "狐狸",
+      "序列帧"
+    ],
+    "featured": true
+  },
+  {
+    "file": "lagoon.cutepower",
+    "title": "水母打拍子",
+    "description": "大小气泡分头升起。连击时，紫色小水母收起触须，再舒展开，慢慢游向水面。",
+    "tags": [
+      "海洋",
+      "水母",
+      "序列帧"
+    ],
+    "featured": true
+  },
+  {
+    "file": "berry-rabbit.cutepower",
+    "title": "莓果茶歇",
+    "description": "粉色小花弹起，身旁偶尔跟着一颗心。连击请来抱着草莓的小兔子。",
+    "tags": [
+      "花朵",
+      "兔子",
+      "序列帧"
+    ],
+    "featured": true
+  },
+  {
+    "file": "pillow-moon.cutepower",
+    "title": "月亮晚安",
+    "description": "一朵睡前小云轻轻浮起，偶尔掉出星光。连击时，弯月在两朵云间打起瞌睡。",
+    "tags": [
+      "夜空",
+      "月亮",
+      "关键帧"
+    ],
+    "featured": false
+  },
+  {
+    "file": "pond.cutepower",
+    "title": "荷塘小调",
+    "description": "水滴跳出水面，绿叶向反方向飘去。第八次输入，小青蛙从叶子中间跳出来。",
+    "tags": [
+      "青蛙",
+      "自然",
+      "关键帧"
+    ],
+    "featured": false
+  },
+  {
+    "file": "airmail.cutepower",
+    "title": "寄一封晴天",
+    "description": "纸飞机带着小小的心向右飞去。连击后，一封贴好爱心封口的信滑到眼前。",
+    "tags": [
+      "纸飞机",
+      "爱心",
+      "关键帧"
+    ],
+    "featured": false
+  }
+]

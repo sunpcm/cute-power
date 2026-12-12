@@ -20,6 +20,7 @@ swiftc -swift-version 5 \
   "$repo_root/Sources/Core/HeiziVisualState.swift" \
   "$repo_root/Sources/Caret/AccessibilityCaret.swift" \
   "$repo_root/Sources/UI/HeiziArtwork.swift" \
+  "$repo_root/Sources/UI/MotionStudioHistory.swift" \
   "$repo_root/Sources/UI/MotionStudioPreview.swift" \
   "$repo_root/Sources/UI/MotionPresetPreviewSession.swift" \
   "$repo_root/Tests/built-in-motion-tests.swift" \

@@ -80,6 +80,7 @@ enum MotionStudioSaveState: Equatable {
 
 final class MotionStudioModel: ObservableObject {
     let store: MotionThemeStore
+    var onBeforeThemeSwitch: ((Data) throws -> Void)?
 
     @Published private(set) var settings: MotionSettings
     @Published private(set) var selectedPart: MotionPart = .paw
@@ -90,6 +91,11 @@ final class MotionStudioModel: ObservableObject {
     @Published private(set) var assetRevision = 0
     @Published private(set) var saveState: MotionStudioSaveState = .saved
 
+    @Published private(set) var themeRevision = 0
+    private var history = MotionStudioHistory()
+    private var writingStore = false
+    private var dragging = false
+    private var recordedDrag = false
     private var selectedLayerIDs: [MotionPart: UUID] = [:]
     private var pendingSettings: MotionSettings?
     private var pendingSave: DispatchWorkItem?
@@ -101,9 +107,12 @@ final class MotionStudioModel: ObservableObject {
         synchronizeSelection()
 
         store.objectWillChange
+            .filter { [weak self] in self?.writingStore == false }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 guard let self else { return }
+                // An out-of-band store replacement breaks the asset chain.
+                self.history = MotionStudioHistory()
                 self.assetRevision += 1
                 guard self.pendingSettings == nil else { return }
                 self.settings = self.store.settings
@@ -147,11 +156,74 @@ final class MotionStudioModel: ObservableObject {
     }
 
     var canAddLayer: Bool {
-        layers.count < MotionSettings.maximumLayers
+        store.loadWarning == nil && layers.count < MotionSettings.maximumLayers
     }
 
     var canDeleteLayer: Bool {
-        layers.count > 1 && selectedLayer != nil
+        store.loadWarning == nil && layers.count > 1 && selectedLayer != nil
+    }
+
+    var canUndoEdit: Bool { store.loadWarning == nil && history.canUndo }
+    var canRedoEdit: Bool { store.loadWarning == nil && history.canRedo }
+
+    func setContinuousEditing(_ active: Bool) {
+        guard active != dragging else { return }
+        dragging = active
+        recordedDrag = false
+    }
+
+    private func snapshot(document: Data? = nil) -> MotionStudioHistory.Snapshot {
+        .init(settings: settings, part: selectedPart, selection: selectedLayerIDs, document: document)
+    }
+
+    private func writeStore<T>(_ write: () throws -> T) rethrows -> T {
+        writingStore = true
+        defer { writingStore = false }
+        return try write()
+    }
+
+    private func changeAssets(switchingTheme: Bool = false, _ change: () throws -> Void) throws {
+        setContinuousEditing(false)
+        guard store.loadWarning == nil else { throw MotionThemeError.unreadableTheme }
+        let document = try store.themeData()
+        let before = snapshot(document: document)
+        if switchingTheme { try onBeforeThemeSwitch?(document) }
+        try writeStore(change)
+        history.record(before)
+        synchronizeAfterAssetChange()
+    }
+
+    @discardableResult
+    func undoEdit() -> Bool { restoreEdit(redoing: false) }
+
+    @discardableResult
+    func redoEdit() -> Bool { restoreEdit(redoing: true) }
+
+    private func restoreEdit(redoing: Bool) -> Bool {
+        setContinuousEditing(false)
+        guard store.loadWarning == nil, commitPendingSettings(),
+              let target = history.target(redoing: redoing) else { return false }
+        do {
+            let inverse: MotionStudioHistory.Snapshot
+            if let document = target.document {
+                inverse = snapshot(document: try store.themeData())
+                try writeStore { try store.importTheme(data: document, recordPrevious: false) }
+            } else {
+                inverse = snapshot()
+                try writeStore { try store.update(target.settings) }
+            }
+            history.didRestore(redoing: redoing, inverse: inverse)
+            selectedPart = target.part
+            selectedLayerIDs = target.selection
+            synchronizeAfterAssetChange()
+            themeRevision += 1
+            feedback = nil
+            return true
+        } catch {
+            feedback = MotionStudioFeedback(kind: .error,
+                message: "无法完成\(redoing ? "重做" : "撤销")，历史记录已保留。\n\(error.localizedDescription)")
+            return false
+        }
     }
 
     var hasUnsavedChanges: Bool {
@@ -172,6 +244,7 @@ final class MotionStudioModel: ObservableObject {
         if part == selectedPart {
             return true
         }
+        setContinuousEditing(false)
         guard commitPendingSettings() else { return false }
         selectedPart = part
         synchronizeSelection()
@@ -180,6 +253,7 @@ final class MotionStudioModel: ObservableObject {
 
     func select(layerID: UUID) {
         guard layers.contains(where: { $0.id == layerID }) else { return }
+        setContinuousEditing(false)
         selectedLayerIDs[selectedPart] = layerID
         selectedLayerID = layerID
     }
@@ -188,6 +262,7 @@ final class MotionStudioModel: ObservableObject {
     func addLayer() -> Bool {
         guard canAddLayer, commitPendingSettings() else { return false }
         var group = layers
+        setContinuousEditing(false)
         var layer = MotionLayer(part: selectedPart)
         let sequence = group.count
         let horizontalInset = sequence.isMultiple(of: 2) ? -8.0 : 8.0
@@ -202,10 +277,25 @@ final class MotionStudioModel: ObservableObject {
         group.append(layer)
         var next = settings
         next.setLayers(group, for: selectedPart)
-        selectedLayerIDs[selectedPart] = layer.id
-        selectedLayerID = layer.id
         apply(next)
+        select(layerID: layer.id)
         return true
+    }
+
+    @discardableResult
+    func duplicateSelectedLayer() -> Bool {
+        guard canAddLayer, let id = selectedLayer?.id, commitPendingSettings() else { return false }
+        do {
+            try changeAssets {
+                let copy = try store.duplicateLayer(id: id)
+                selectedLayerIDs[selectedPart] = copy
+            }
+            feedback = MotionStudioFeedback(kind: .success, message: "已复制图层并选中副本。")
+            return true
+        } catch {
+            feedback = MotionStudioFeedback(kind: .error, message: "复制图层失败。\n\(error.localizedDescription)")
+            return false
+        }
     }
 
     @discardableResult
@@ -221,9 +311,14 @@ final class MotionStudioModel: ObservableObject {
         next.setLayers(group, for: selectedPart)
         let replacementIndex = min(index, group.count - 1)
         let replacementID = group[replacementIndex].id
-        selectedLayerIDs[selectedPart] = replacementID
-        selectedLayerID = replacementID
-        apply(next)
+        do {
+            let before = snapshot(document: try store.themeData())
+            apply(next, before: before)
+            select(layerID: replacementID)
+        } catch {
+            feedback = MotionStudioFeedback(kind: .error, message: "无法备份图层，未删除。\n\(error.localizedDescription)")
+            return false
+        }
         return true
     }
 
@@ -252,7 +347,7 @@ final class MotionStudioModel: ObservableObject {
             let bounded = clamped(seconds, to: 0...maximum)
             layer[keyPath: segment.fraction] = min(
                 max(0, 1 - layer[keyPath: segment.otherFraction]),
-                bounded / layer.duration
+                bounded / layer.playbackDuration
             )
         }
     }
@@ -263,6 +358,7 @@ final class MotionStudioModel: ObservableObject {
         pendingSave = nil
 
         guard let pendingSettings else { return true }
+        guard store.loadWarning == nil else { return false }
         let wasFailed: Bool
         if case .failed = saveState {
             wasFailed = true
@@ -271,7 +367,8 @@ final class MotionStudioModel: ObservableObject {
         }
 
         do {
-            try store.update(pendingSettings)
+            try writeStore { try store.update(pendingSettings) }
+            history.commitDraft()
             self.pendingSettings = nil
             settings = store.settings
             synchronizeSelection()
@@ -301,6 +398,8 @@ final class MotionStudioModel: ObservableObject {
     }
 
     func discardPendingSettings() {
+        setContinuousEditing(false)
+        history.discardDraft()
         pendingSave?.cancel()
         pendingSave = nil
         pendingSettings = nil
@@ -319,6 +418,68 @@ final class MotionStudioModel: ObservableObject {
 
     func replaceImage(for layerID: UUID, with url: URL) {
         replaceLayerImage(for: layerID) { url }
+    }
+
+    /// Studio imports start in natural filename order; the store preserves the
+    /// supplied order, and later edits operate on stable frame identities.
+    @discardableResult
+    func replaceSequence(for layerID: UUID, with urls: [URL]) -> Bool {
+        guard commitPendingSettings() else { return false }
+        let layerLabel = layerTitle(for: layerID)
+        let ordered = urls.sorted { lhs, rhs in
+            let comparison = lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent)
+            if comparison == .orderedSame {
+                return lhs.path < rhs.path
+            }
+            return comparison == .orderedAscending
+        }
+        do {
+            try changeAssets { try store.replaceSequence(for: layerID, with: ordered) }
+            feedback = MotionStudioFeedback(
+                kind: .success,
+                message: "\(layerLabel)已导入 \(ordered.count) 张 PNG 序列帧并自动保存。"
+            )
+            return true
+        } catch {
+            feedback = MotionStudioFeedback(
+                kind: .error,
+                message: "无法导入\(layerLabel)的序列。请选择 \(MotionImageFrame.countRange.lowerBound)–\(MotionImageFrame.countRange.upperBound) 张源像素尺寸一致的 PNG。\n\(error.localizedDescription)"
+            )
+            return false
+        }
+    }
+
+    @discardableResult
+    func updateFrameHold(layerID: UUID, frameID: UUID, milliseconds: Int) -> Bool {
+        guard let frame = layers.first(where: { $0.id == layerID })?
+            .frames.first(where: { $0.id == frameID }) else { return false }
+        let range = MotionImageFrame.holdRange
+        let bounded = min(max(milliseconds, range.lowerBound), range.upperBound)
+        guard frame.holdMilliseconds != bounded else { return true }
+        updateLayer(id: layerID) { layer in
+            guard let index = layer.frames.firstIndex(where: { $0.id == frameID }) else { return }
+            layer.frames[index].holdMilliseconds = bounded
+        }
+        return true
+    }
+
+    /// Move exactly one position relative to the current draft, not a row's
+    /// possibly stale index. No wrapping or cross-layer edits.
+    @discardableResult
+    func moveFrame(layerID: UUID, frameID: UUID, offset: Int) -> Bool {
+        guard offset == -1 || offset == 1,
+              let layer = layers.first(where: { $0.id == layerID }),
+              let index = layer.frames.firstIndex(where: { $0.id == frameID }),
+              layer.frames.indices.contains(index + offset) else { return false }
+        updateLayer(id: layerID) { $0.frames.swapAt(index, index + offset) }
+        return true
+    }
+
+    func reportImageDropFailure(for layerID: UUID, failedCount: Int) {
+        feedback = MotionStudioFeedback(
+            kind: .error,
+            message: "无法为\(layerTitle(for: layerID))读取拖入的 \(failedCount) 个文件。整批导入已取消，原素材未改变。"
+        )
     }
 
     @discardableResult
@@ -341,8 +502,7 @@ final class MotionStudioModel: ObservableObject {
         guard commitPendingSettings() else { return false }
         let layerLabel = layerTitle(for: layerID)
         do {
-            try store.replaceImage(for: layerID, with: resolveURL())
-            assetRevision += 1
+            try changeAssets { try store.replaceImage(for: layerID, with: resolveURL()) }
             feedback = MotionStudioFeedback(
                 kind: .success,
                 message: assetTitle.map { "\(layerLabel)已使用内置素材“\($0)”并自动保存。" }
@@ -364,8 +524,7 @@ final class MotionStudioModel: ObservableObject {
         guard commitPendingSettings() else { return }
         let layerLabel = layerTitle(for: layerID)
         do {
-            try store.restoreImage(for: layerID)
-            assetRevision += 1
+            try changeAssets { try store.restoreImage(for: layerID) }
             feedback = MotionStudioFeedback(
                 kind: .info,
                 message: "\(layerLabel)已恢复为内置美术。"
@@ -418,12 +577,11 @@ final class MotionStudioModel: ObservableObject {
         guard commitPendingSettings() else { return false }
         do {
             let url = try resolveURL()
-            try store.importTheme(from: url)
-            settings = store.settings
-            if let previewPart { selectedPart = previewPart }
-            synchronizeSelection()
-            assetRevision += 1
-            saveState = .saved
+            try changeAssets(switchingTheme: true) {
+                try store.importTheme(from: url)
+                if let previewPart { selectedPart = previewPart }
+            }
+            themeRevision += 1
             feedback = MotionStudioFeedback(
                 kind: .success,
                 message: title.map { "已应用内置主题“\($0)”。可恢复上一个主题一次。" }
@@ -443,17 +601,71 @@ final class MotionStudioModel: ObservableObject {
         }
     }
 
+    func applyThemeData(_ data: Data) throws {
+        guard commitPendingSettings() else { throw MotionThemeError.writeFailed }
+        do {
+            try changeAssets(switchingTheme: true) { try store.importTheme(data: data) }
+        } catch {
+            feedback = MotionStudioFeedback(kind: .error,
+                message: "未能切换主题，当前作品保持不变。\n\(error.localizedDescription)")
+            throw error
+        }
+        themeRevision += 1
+        feedback = MotionStudioFeedback(kind: .success, message: "已应用主题，可恢复上一个主题一次。")
+    }
+
+    func retryLoad() {
+        guard store.loadWarning != nil else { return }
+        writeStore { store.retryLoad(preservingCurrent: hasUnsavedChanges) }
+        if hasUnsavedChanges {
+            // A file can break while autosave is pending. Reloading must
+            // neither overwrite that draft nor silently write it to disk.
+            if store.loadWarning == nil {
+                assetRevision += 1
+                feedback = MotionStudioFeedback(kind: .info,
+                    message: "原主题已恢复，草稿仍在。请核对后重试保存。")
+            } else {
+                feedback = MotionStudioFeedback(kind: .error,
+                    message: "草稿仍在，无法确认磁盘上的主题与编辑前一致。请修回原件后重试，或放弃草稿再加载磁盘上的主题。")
+            }
+        } else {
+            finishRecovery()
+        }
+    }
+
+    func recoverAsNew() {
+        guard store.loadWarning != nil, !hasUnsavedChanges else { return }
+        do {
+            try writeStore { try store.recoverAsNew() }
+            finishRecovery()
+        } catch {
+            feedback = MotionStudioFeedback(kind: .error,
+                message: "未能备份并新建主题。\n\(error.localizedDescription)")
+        }
+    }
+
+    private func finishRecovery() {
+        history = MotionStudioHistory()
+        synchronizeAfterAssetChange()
+        themeRevision += 1
+        feedback = store.loadWarning == nil ? nil :
+            MotionStudioFeedback(kind: .error, message: "仍无法加载，请检查文件和访问权限。")
+    }
+
     func restorePreviousTheme() {
         guard commitPendingSettings() else { return }
         do {
-            try store.restorePreviousTheme()
-            settings = store.settings
-            synchronizeSelection()
-            assetRevision += 1
-            saveState = .saved
+            guard canRestorePreviousTheme else { throw MotionThemeError.noPreviousTheme }
+            if store.loadWarning != nil {
+                try writeStore { try store.restorePreviousTheme() }
+                finishRecovery()
+            } else {
+                try changeAssets(switchingTheme: true) { try store.restorePreviousTheme() }
+                themeRevision += 1
+            }
             feedback = MotionStudioFeedback(
                 kind: .success,
-                message: "已恢复上一个主题。上一主题快照已用完，如需再次切换请重新导入。"
+                message: "已恢复上一个主题。一次性恢复快照已用完。"
             )
         } catch {
             feedback = MotionStudioFeedback(
@@ -463,15 +675,42 @@ final class MotionStudioModel: ObservableObject {
         }
     }
 
-    func image(for layerID: UUID) -> CGImage? {
-        store.image(for: layerID)
+    // Layer thumbnails follow the first frame of the draft immediately;
+    // callers may also pass an individual frame ID for the editor.
+    func image(for id: UUID) -> CGImage? {
+        store.image(for: thumbnailAssetID(for: id))
     }
 
-    func imageName(for layerID: UUID) -> String? {
-        store.imageName(for: layerID)
+    func imageName(for id: UUID) -> String? {
+        store.imageName(for: thumbnailAssetID(for: id))
     }
 
-    private func apply(_ next: MotionSettings) {
+    private func thumbnailAssetID(for id: UUID) -> UUID {
+        for part in MotionPart.allCases {
+            if let layer = settings.layers(for: part).first(where: { $0.id == id }) {
+                return layer.frames.first?.id ?? id
+            }
+        }
+        return id
+    }
+
+    private func synchronizeAfterAssetChange() {
+        // Asset replacement also changes store.settings (including frame IDs).
+        // Do not wait for the asynchronous objectWillChange observer: an edit
+        // immediately following replacement must start from the new settings.
+        settings = store.settings
+        synchronizeSelection()
+        assetRevision += 1
+        saveState = .saved
+    }
+
+    private func apply(_ next: MotionSettings, before: MotionStudioHistory.Snapshot? = nil) {
+        guard store.loadWarning == nil, next != settings else { return }
+        if before != nil { setContinuousEditing(false) }
+        if !recordedDrag {
+            history.record(before ?? snapshot(), draft: true)
+            recordedDrag = dragging
+        }
         settings = next
         pendingSettings = next
         saveState = .pending
@@ -629,16 +868,25 @@ enum MotionStudioFadeSegment {
     }
 
     func seconds(for layer: MotionLayer) -> Double {
-        layer[keyPath: fraction] * layer.duration
+        layer[keyPath: fraction] * layer.playbackDuration
     }
 
     func maximumSeconds(for layer: MotionLayer) -> Double {
-        max(0, 1 - layer[keyPath: otherFraction]) * layer.duration
+        max(0, 1 - layer[keyPath: otherFraction]) * layer.playbackDuration
     }
 }
 
+enum MotionStudioPreviewMode: String, CaseIterable {
+    case all = "全部图层"
+    case probability = "实际概率"
+    case solo = "当前层独显"
+}
+
 final class MotionStudioPlaybackController: ObservableObject {
-    @Published private(set) var progress = 0.22
+    @Published var mode: MotionStudioPreviewMode { didSet { render() } }
+    @Published var loops = true
+    @Published var selectedLayerID: UUID? { didSet { render() } }
+    @Published private(set) var progress = 0.0
     @Published private(set) var isPlaying = false
     @Published private(set) var duration: Double = 0.62
 
@@ -648,7 +896,9 @@ final class MotionStudioPlaybackController: ObservableObject {
     private var probabilitySamples: [UUID: Double] = [:]
     private let sampleProbability: () -> Double
 
-    init(sampleProbability: @escaping () -> Double = { Double.random(in: 0..<1) }) {
+    init(mode: MotionStudioPreviewMode = .probability,
+         sampleProbability: @escaping () -> Double = { Double.random(in: 0..<1) }) {
+        self.mode = mode
         self.sampleProbability = sampleProbability
     }
 
@@ -684,7 +934,8 @@ final class MotionStudioPlaybackController: ObservableObject {
         stopTimer()
         isPlaying = false
         self.duration = max(duration, 0.001)
-        progress = 0.22
+        beginCycle()
+        progress = 0
         render()
     }
 
@@ -737,6 +988,28 @@ final class MotionStudioPlaybackController: ObservableObject {
         isPlaying = false
     }
 
+    func frameIndex(in layer: MotionLayer) -> Int? {
+        let time = progress * duration
+        guard time >= layer.delay else { return nil }
+        var end = 0
+        return layer.frames.firstIndex { frame in
+            end += frame.holdMilliseconds
+            return time < layer.delay + Double(end) / 1000
+        }
+    }
+
+    /// Seek to the midpoint, so even a 1 ms PNG can be checked regardless of
+    /// display refresh rate. Keep the group clock, including the layer delay.
+    func inspectFrame(_ index: Int, in layer: MotionLayer, duration: Double) {
+        guard layer.frames.indices.contains(index), duration > 0 else { return }
+        let start = layer.frames.prefix(index).reduce(0) { $0 + $1.holdMilliseconds }
+        let midpoint = Double(start) + Double(layer.frames[index].holdMilliseconds) / 2
+        self.duration = duration
+        selectedLayerID = layer.id
+        mode = .solo
+        scrub(to: (layer.delay + midpoint / 1000) / duration)
+    }
+
     private func startTimer() {
         previousTick = ProcessInfo.processInfo.systemUptime
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -766,12 +1039,20 @@ final class MotionStudioPlaybackController: ObservableObject {
     func advance(by elapsed: TimeInterval) {
         guard isPlaying else { return }
         let next = progress + max(0, elapsed) / duration
-        if next >= 1 { beginCycle() }
+        if next >= 1 {
+            guard loops else {
+                scrub(to: 1)
+                return
+            }
+            beginCycle()
+        }
         progress = next.truncatingRemainder(dividingBy: 1)
         render()
     }
 
     private func render() {
+        renderer?.mode = mode
+        renderer?.selectedLayerID = selectedLayerID
         renderer?.render(progress: progress)
     }
 }
@@ -783,7 +1064,9 @@ final class MotionStudioCanvasNSView: NSView {
     var zoom = 1.0
     var canvasBackground: MotionStudioCanvasBackground = .paper
 
-    private var progress = 0.22
+    var mode: MotionStudioPreviewMode = .probability
+    var selectedLayerID: UUID?
+    private var progress = 0.0
     var probabilityRoll: (UUID) -> Double = { _ in 0 }
 
     override var isFlipped: Bool { true }
@@ -849,10 +1132,19 @@ final class MotionStudioCanvasNSView: NSView {
             y: canvas.height * 0.62
         )
         let sceneDuration = max(settings.sceneDuration(for: selectedPart), 0.001)
-        // Sample even currently guaranteed or excluded layers so changing a
-        // threshold during the cycle uses the original roll.
-        for layer in settings.layers(for: selectedPart) {
-            _ = probabilityRoll(layer.id)
+        var preview = settings
+        let layers = settings.layers(for: selectedPart)
+        if mode == .probability {
+            // Keep the same roll across scrubs and probability edits, even
+            // when a layer starts at a guaranteed or excluded endpoint.
+            for layer in layers { _ = probabilityRoll(layer.id) }
+        } else {
+            let visible = layers.filter { mode == .all || $0.id == selectedLayerID }
+            preview.setLayers(visible.map {
+                var copy = $0
+                copy.appearanceProbability = 1
+                return copy
+            }, for: selectedPart)
         }
         var state = HeiziVisualState()
         state.addComposition(
@@ -861,7 +1153,7 @@ final class MotionStudioCanvasNSView: NSView {
             in: canvas,
             gentle: false,
             now: -sceneDuration * progress,
-            settings: settings,
+            settings: preview,
             theme: store,
             probabilityRoll: probabilityRoll
         )

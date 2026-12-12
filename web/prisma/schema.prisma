@@ -1,0 +1,173 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id         String     @id @default(cuid())
+  email      String     @unique
+  name       String
+  bio        String     @default("")
+  avatar     String     @default("paw")
+  role       String     @default("user")
+  restricted Boolean    @default(false)
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+  sessions   Session[]
+  themes     Theme[]
+  favorites  Favorite[]
+  downloads  Download[]
+  reports    Report[]
+  audits     Audit[]
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  emailHash  String   @unique
+  codeHash   String
+  attempts   Int      @default(0)
+  sentAt     DateTime
+  expiresAt  DateTime
+  windowFrom DateTime
+  sends      Int
+  createdAt  DateTime @default(now())
+
+  @@index([windowFrom])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Theme {
+  id              String     @id @default(cuid())
+  ownerId         String
+  owner           User       @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  title           String
+  description     String     @default("")
+  tags            String[]   @default([])
+  license         String     @default("personal")
+  visibility      String     @default("private")
+  status          String     @default("draft")
+  reason          String     @default("")
+  official        Boolean    @default(false)
+  featured        Boolean    @default(false)
+  current         Int        @default(1)
+  downloads       Int        @default(0)
+  deletedAt       DateTime?
+  // 归档原作 ID，原作永久清理后仍保留授权来源。
+  sourceId        String?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  versions        Version[]
+  favorites       Favorite[]
+  shares          Share[]
+  reports         Report[]
+  downloadHistory Download[]
+
+  @@index([ownerId, deletedAt, updatedAt])
+  @@index([visibility, status, deletedAt, featured, createdAt])
+  @@index([deletedAt])
+  @@index([status, updatedAt])
+}
+
+model Version {
+  id        String   @id @default(cuid())
+  themeId   String
+  theme     Theme    @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  number    Int
+  sha256    String
+  size      Int
+  format    Int
+  note      String   @default("")
+  createdAt DateTime @default(now())
+
+  @@unique([themeId, number])
+  @@index([sha256])
+}
+
+model Favorite {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  themeId   String
+  theme     Theme    @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, themeId])
+  @@index([themeId])
+}
+
+model Download {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  themeId   String
+  theme     Theme    @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  title     String   @default("")
+  shareId   String?
+  number    Int
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([themeId])
+}
+
+model Share {
+  id        String    @id @default(cuid())
+  themeId   String
+  theme     Theme     @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  token     String    @unique
+  number    Int
+  expiresAt DateTime?
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([themeId])
+}
+
+model Report {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  themeId   String
+  theme     Theme    @relation(fields: [themeId], references: [id], onDelete: Cascade)
+  reason    String
+  status    String   @default("open")
+  createdAt DateTime @default(now())
+
+  @@index([status, createdAt])
+  @@index([userId])
+  @@index([themeId])
+}
+
+model Audit {
+  id        String   @id @default(cuid())
+  actorId   String
+  actor     User     @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  action    String
+  target    String
+  detail    String   @default("")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId])
+}
+
+model Tag {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  createdAt DateTime @default(now())
+}

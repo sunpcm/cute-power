@@ -10,6 +10,7 @@
 //
 
 import AppKit
+import Combine
 
 protocol HeiziTryPhysicalEventTracking: AnyObject {
     func beginPhysicalKeyEvent(_ id: UInt64)
@@ -39,6 +40,14 @@ final class PhraseHeadDisplayGate {
 final class HeiziTryWindowHost: NSWindow {
     weak var physicalKeyResponder: NSResponder?
     var onQualifiedPhysicalKeyDown: ((UInt64) -> Void)?
+
+    var onClose: (() -> Void)?
+
+    override func close() {
+        // 未再次 orderFront 的复用窗口不一定再收到 willClose 通知。
+        onClose?()
+        super.close()
+    }
 
     override func sendEvent(_ event: NSEvent) {
         var physicalEvent: (
@@ -84,7 +93,33 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
 
     private var window: HeiziTryWindowHost?
     private var editor: HeiziTryTextView?
-    private var progressLabel: NSTextField?
+    var onOpenLibrary: (() -> Void)?
+    var onApplyTheme: ((Data) throws -> Void)? {
+        didSet { renderTheme() }
+    }
+    var onUndoTheme: (() throws -> Void)? {
+        // 回调可能在 store.objectWillChange 中被清除，不能同步读取尚未提交的主题。
+        didSet { updateUndoButton() }
+    }
+    var onDemo: ((CGPoint) -> Void)?
+    var onTogglePause: (() -> Void)?
+    var onRequestAccess: (() -> Void)?
+
+    private var board: TrialBoard?
+    private var currentStore: MotionThemeStore?
+    private var currentChanges: AnyCancellable?
+    private var resources = Bundle.main
+    private var preview: (index: Int, session: MotionPresetPreviewSession)?
+    var previewStore: MotionThemeStore? { preview?.session.store }
+    private var canUndoSwitch = false
+    private struct PresetHeader: Decodable { let settings: MotionSettings }
+    private lazy var presetSettings: [MotionSettings?] = BuiltInMotionTheme.allCases.map { theme in
+        guard let data = try? Data(contentsOf: theme.url(in: resources)) else { return nil }
+        return try? JSONDecoder().decode(PresetHeader.self, from: data).settings
+    }
+    private var normalizedPresets: [Int: Data] = [:]
+    private var paused = false
+    private var authorized = false
     private var displayedStreak = 0
     private var displayedPeek = false
     private var isClearingEditor = false
@@ -116,7 +151,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     /// 由 AppDelegate 的连续确认模型驱动显示。窗口不自行累计，也不判断何时探头；
     /// “相邻确认不超过 2 秒”的停顿是否归零由同一套模型决定，避免界面与全局节奏各用一套时间。
     func updateStreak(_ count: Int, didPeek: Bool) {
-        displayedStreak = max(0, min(count, 8))
+        displayedStreak = paused ? 0 : max(0, min(count, 8))
         displayedPeek = didPeek
         renderStreakLabel()
     }
@@ -136,122 +171,62 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         return editor.caretScreenPoint()
     }
 
-    private func makeWindowIfNeeded() -> HeiziTryWindowHost {
-        if let window {
-            return window
-        }
-
+    // 离屏测试与 show() 共用相同的视图、动作和窗口委托，可注入隔离的作品目录。
+    func makeWindowIfNeeded(store: MotionThemeStore = .shared, bundle: Bundle = .main,
+                            autosave: Bool = true) -> HeiziTryWindowHost {
+        if let window { return window }
         let window = HeiziTryWindowHost(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 620, height: 510),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "cute power"
-        window.minSize = NSSize(width: 520, height: 420)
+        window.contentMinSize = TrialBoard.minimum
         window.isReleasedWhenClosed = false
+        window.isRestorable = false
         window.delegate = self
-        window.setFrameAutosaveName("HeiziTryWindowFrame")
-
-        let backdrop = NSVisualEffectView()
-        backdrop.material = .windowBackground
-        backdrop.blendingMode = .behindWindow
-        backdrop.state = .followsWindowActiveState
-        window.contentView = backdrop
-
-        let content = NSView()
-        content.translatesAutoresizingMaskIntoConstraints = false
-        backdrop.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
-            content.topAnchor.constraint(equalTo: backdrop.topAnchor),
-            content.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
-        ])
-
-        let prompt = NSTextField(labelWithString: "连续确认 8 次，cute power 会探头")
-        prompt.font = .systemFont(ofSize: 15, weight: .medium)
-        prompt.textColor = .labelColor
-
-        let divider = NSBox()
-        divider.boxType = .separator
+        window.center()
+        if autosave { window.setFrameAutosaveName("HeiziTryWindowFrame") }
 
         let editor = makeEditor()
         self.editor = editor
+        self.window = window
+        resources = bundle
+        currentStore = store
+        // 只显示本窗口刚确认的换肤记录，其他来源的编辑会让它失效。
+        currentChanges = store.objectWillChange.sink { [weak self] _ in
+            self?.canUndoSwitch = false
+            DispatchQueue.main.async { [weak self] in self?.renderTheme() }
+        }
+        window.onClose = { [weak self] in self?.endTrial() }
         window.physicalKeyResponder = editor
         window.onQualifiedPhysicalKeyDown = { [weak self] eventID in
-            self?.onPhysicalKeyDown(eventID)
+            guard let self, !self.paused else { return }
+            self.onPhysicalKeyDown(eventID)
         }
-
-        let scrollView = NSScrollView()
-        scrollView.borderType = .bezelBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
-        scrollView.documentView = editor
-
-        let progress = NSTextField(labelWithString: "")
-        progress.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        progress.textColor = .secondaryLabelColor
-        progress.setAccessibilityLabel("连续确认次数")
-        self.progressLabel = progress
-        renderStreakLabel()
-
-        let resetButton = NSButton(
-            title: "重新试打",
-            target: self,
-            action: #selector(clearTrial)
-        )
-        resetButton.bezelStyle = .rounded
-        resetButton.controlSize = .large
-
-        let studioButton = NSButton(
-            title: "动效工作台",
-            target: self,
-            action: #selector(openMotionStudio)
-        )
-        studioButton.bezelStyle = .rounded
-        studioButton.controlSize = .large
-
-        let footerSpacer = NSView()
-        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let footer = NSStackView(
-            views: [progress, footerSpacer, studioButton, resetButton]
-        )
-        footer.orientation = .horizontal
-        footer.alignment = .centerY
-        footer.spacing = 12
-
-        for view in [prompt, divider, scrollView, footer] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
+        let board = TrialBoard(frame: window.contentLayoutRect, editor: editor,
+                               studioTitle: "动效工作台", bundle: bundle)
+        self.board = board
+        window.contentView = board
+        let actions: [(NSButton, Selector)] = [
+            (board.clear, #selector(clearTrial)), (board.studio, #selector(openMotionStudio)),
+            (board.library, #selector(openLibrary)), (board.pause, #selector(togglePause)),
+            (board.demo, #selector(demo)), (board.access, #selector(requestAccess)),
+            (board.apply, #selector(applyPreview)), (board.cancel, #selector(cancelPreview)),
+            (board.undo, #selector(undoTheme))
+        ]
+        for (button, action) in actions {
+            button.target = self
+            button.action = action
         }
-
-        NSLayoutConstraint.activate([
-            prompt.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            prompt.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            prompt.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
-
-            divider.leadingAnchor.constraint(equalTo: prompt.leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            divider.topAnchor.constraint(equalTo: prompt.bottomAnchor, constant: 18),
-
-            scrollView.leadingAnchor.constraint(equalTo: prompt.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            scrollView.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 16),
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 210),
-
-            footer.leadingAnchor.constraint(equalTo: prompt.leadingAnchor),
-            footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            footer.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 14),
-            footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
-
-            resetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
-            studioButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 112),
-        ])
+        for (index, button) in board.themes.enumerated() {
+            button.tag = index
+            button.target = self
+            button.action = #selector(selectTheme(_:))
+        }
+        renderTheme()
+        updateAvailability(paused: paused, authorized: authorized)
 
         editor.onCommittedInsertion = { [weak self] eventID in
             self?.handleCommittedInsertion(eventID: eventID)
@@ -264,8 +239,6 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         }
         editor.delegate = self
 
-        self.window = window
-        window.center()
         window.initialFirstResponder = editor
         return window
     }
@@ -290,10 +263,9 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         editor.allowsUndo = true
         editor.isEditable = true
         editor.isSelectable = true
-        editor.drawsBackground = true
-        editor.backgroundColor = NSColor.textBackgroundColor
-        editor.textColor = NSColor.labelColor
-        editor.insertionPointColor = NSColor.labelColor
+        editor.drawsBackground = false
+        editor.textColor = TrialPalette.ink
+        editor.insertionPointColor = TrialPalette.accent
         editor.font = NSFont.systemFont(ofSize: 18)
         editor.textContainerInset = NSSize(width: 12, height: 12)
         editor.isVerticallyResizable = true
@@ -335,7 +307,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     private func handleCommittedInsertion(eventID: UInt64?) {
-        guard !isClearingEditor else { return }
+        guard !isClearingEditor, !paused else { return }
         guard let editor, let point = editor.caretScreenPoint() else {
             requestReset()
             return
@@ -345,7 +317,7 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     private func handleCommittedBackspace() {
-        guard !isClearingEditor else { return }
+        guard !isClearingEditor, !paused else { return }
         guard let editor, let point = editor.caretScreenPoint() else {
             requestReset()
             return
@@ -369,30 +341,199 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
     }
 
     private func renderStreakLabel() {
-        progressLabel?.stringValue = "\(displayedStreak) / 8 次确认"
-        progressLabel?.textColor = displayedPeek
-            ? .controlAccentColor
-            : .secondaryLabelColor
-        progressLabel?.setAccessibilityValue(
-            displayedPeek ? "8 次确认，cute power 已探头" : "\(displayedStreak) 次确认"
-        )
+        board?.renderStreak(displayedStreak, peek: displayedPeek, paused: paused)
+    }
+
+    func updateAvailability(paused: Bool, authorized: Bool) {
+        let changed = self.paused != paused
+        self.paused = paused
+        self.authorized = authorized
+        if changed { updateStreak(0, didPeek: false) }
+        guard let board else { return }
+        board.pause.title = paused ? "恢复" : "暂停"
+        board.demo.isEnabled = !paused
+        board.scope.stringValue = paused ? "仍可编辑 · 正文不保存" : "试打无需授权 · 正文不保存"
+        board.hint.stringValue = paused
+            ? "动效已暂停，点右上角「恢复」即可继续试打。"
+            : "一次选词算一次确认。间隔不超过 2 秒，连续确认 8 次，小猫就会探头。"
+        board.access.title = authorized ? "辅助功能已授权" : "授权全局动效…"
+        board.access.isEnabled = !authorized
+        board.access.toolTip = "全局动效需要辅助功能权限，定位到光标后才会响应。"
+        renderStreakLabel()
+        renderTheme()
+    }
+
+    // 资源可能使用旧版编码。仅对参数匹配的候选走一次正式导入，缓存规范化后的内置数据。
+    private func currentCard(in store: MotionThemeStore) -> Int? {
+        guard store.loadWarning == nil else { return nil }
+        if store.settings == MotionSettings(), store.image(for: .paw) == nil,
+           store.image(for: .head) == nil { return 0 }
+        for (offset, settings) in presetSettings.enumerated() where settings == store.settings {
+            let index = offset + 1
+            if normalizedPresets[index] == nil {
+                let theme = BuiltInMotionTheme.allCases[offset]
+                normalizedPresets[index] = try? MotionPresetPreviewSession(theme: theme, in: resources)
+                    .store.themeData()
+            }
+            if let data = normalizedPresets[index], (try? store.themeData()) == data { return index }
+        }
+        return nil
+    }
+
+    // 图片可单独替换；设置一致时还要比较含图片的完整作品。应用瞬间再次核对实存。
+    private func matchesCurrent(_ candidate: MotionThemeStore, in store: MotionThemeStore) throws -> Bool {
+        guard candidate.settings == store.settings else { return false }
+        return try candidate.themeData() == store.themeData()
+    }
+
+    private func updateUndoButton() {
+        board?.undo.isHidden = preview != nil || !canUndoSwitch || onUndoTheme == nil
+    }
+
+    private func renderTheme() {
+        guard let board, let currentStore else { return }
+        let live = currentCard(in: currentStore)
+        let inUse = preview.map { (try? matchesCurrent($0.session.store, in: currentStore)) == true } ?? false
+        let selected = preview?.index ?? live
+        for tile in board.themes { tile.chosen = tile.tag == selected }
+        board.heading.stringValue = paused ? "动效已暂停" :
+            (preview.map { "试用 · " + board.themes[$0.index].title } ?? "试试手感")
+        board.cancel.isHidden = preview == nil
+        board.apply.isHidden = preview == nil
+        board.apply.title = inUse ? "使用中" : "应用主题"
+        board.apply.isEnabled = !inUse && currentStore.loadWarning == nil && onApplyTheme != nil
+        updateUndoButton()
+        board.status.textColor = preview == nil ? TrialPalette.soft : TrialPalette.accent
+        let status = live.map { "正在使用" + board.themes[$0].title } ?? "自定义主题"
+        board.status.stringValue = (preview == nil || inUse ? "" : "仅在此预览 · ") + status
+        board.status.toolTip = nil
+        if currentStore.loadWarning != nil {
+            showError("作品未能加载，请到动效工作台恢复", detail: currentStore.loadWarning)
+        }
+    }
+
+    private func showError(_ message: String, detail: String?) {
+        board?.status.textColor = TrialPalette.error
+        board?.status.stringValue = message
+        board?.status.toolTip = detail
+    }
+
+    private func resetSession() {
+        lastResetUptime = -.greatestFiniteMagnitude
+        requestReset()
+    }
+
+    @objc private func selectTheme(_ sender: TrialButton) {
+        do {
+            let session: MotionPresetPreviewSession
+            if sender.tag == 0 {
+                session = try MotionPresetPreviewSession(data: MotionThemeStore.originalThemeData())
+            } else {
+                session = try MotionPresetPreviewSession(
+                    theme: BuiltInMotionTheme.allCases[sender.tag - 1], in: resources
+                )
+            }
+            preview = (sender.tag, session)
+            resetSession()
+            renderTheme()
+            demo()
+        } catch {
+            showError("无法预览「" + sender.title + "」，请检查内置资源", detail: error.localizedDescription)
+        }
+    }
+
+    func cancelThemePreview() {
+        guard preview != nil else { return }
+        preview = nil
+        resetSession()
+        renderTheme()
+    }
+
+    @objc private func cancelPreview() {
+        cancelThemePreview()
+        focusEditor()
+    }
+
+    @objc private func applyPreview() {
+        guard let preview, let currentStore, let onApplyTheme else { return }
+        do {
+            guard currentStore.loadWarning == nil,
+                  try !matchesCurrent(preview.session.store, in: currentStore) else {
+                renderTheme()
+                return
+            }
+            let data = try preview.session.store.themeData()
+            if preview.index != 0 { normalizedPresets[preview.index] = data }
+            try onApplyTheme(data)
+            canUndoSwitch = true
+            self.preview = nil
+            resetSession()
+            renderTheme()
+            demo()
+        } catch {
+            showError("应用失败，请到动效工作台检查当前作品", detail: error.localizedDescription)
+        }
+    }
+
+    @objc private func undoTheme() {
+        guard preview == nil, canUndoSwitch, let onUndoTheme else { return }
+        do {
+            try onUndoTheme()
+            canUndoSwitch = false
+            resetSession()
+            renderTheme()
+            demo()
+        } catch {
+            showError("未能撤销换主题，请在工作台查看历史", detail: error.localizedDescription)
+        }
+    }
+
+    @objc private func demo() {
+        focusEditor()
+        guard !paused, let editor, let window else { return }
+        let visible = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
+        if let caret = editor.caretScreenPoint(), visible.contains(caret) {
+            onDemo?(caret)
+        } else {
+            onDemo?(CGPoint(x: visible.midX, y: visible.midY))
+        }
+    }
+
+    @objc private func togglePause() {
+        onTogglePause?()
+        focusEditor()
+    }
+
+    @objc private func requestAccess() {
+        guard !authorized else { return }
+        onRequestAccess?()
     }
 
     @objc private func openMotionStudio() {
+        cancelThemePreview()
         onOpenMotionStudio()
+    }
+
+    @objc private func openLibrary() {
+        cancelThemePreview()
+        onOpenLibrary?()
     }
 
     @objc private func clearTrial() {
         isClearingEditor = true
         editor?.clearTrialContents()
         isClearingEditor = false
-        updateStreak(0, didPeek: false)
-        lastResetUptime = -.greatestFiniteMagnitude
-        onReset()
+        resetSession()
         focusEditor()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        board?.needsDisplay = true
+        renderTheme()
+    }
+
     func windowDidResignKey(_ notification: Notification) {
+        board?.needsDisplay = true
         editor?.discardMarkedText()
         requestReset()
     }
@@ -401,16 +542,13 @@ final class HeiziTryWindow: NSObject, NSWindowDelegate, NSTextViewDelegate {
         requestReset()
     }
 
-    func windowWillClose(_ notification: Notification) {
+    private func endTrial() {
         isClearingEditor = true
-        editor?.discardMarkedText()
         editor?.clearTrialContents()
         isClearingEditor = false
-        updateStreak(0, didPeek: false)
-
-        // 关闭本身必须重置，不受同一次 resign-key 的合并窗口影响。
-        lastResetUptime = -.greatestFiniteMagnitude
-        requestReset()
+        preview = nil
+        renderTheme()
+        resetSession()
     }
 
     func textDidEndEditing(_ notification: Notification) {
@@ -599,10 +737,28 @@ final class HeiziTryTextView: NSTextView, HeiziTryPhysicalEventTracking {
 
     func clearTrialContents() {
         suppressionDepth += 1
+        defer { suppressionDepth -= 1 }
+        physicalEventID = nil
         inputContext?.discardMarkedText()
+        if hasMarkedText() { unmarkText() }
+        // 先结束连续输入合并，再清除正文和试打窗口专属的 undo/redo 栈。
+        // 即使用户已经删空正文，也可能仍有引用旧文本范围的删除记录。
+        breakUndoCoalescing()
         string = ""
         setSelectedRange(NSRange(location: 0, length: 0))
-        suppressionDepth -= 1
+        undoManager?.removeAllActions()
+        scrollRangeToVisible(selectedRange())
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard textStorage?.length == 0, !hasMarkedText() else { return }
+        let origin = textContainerOrigin
+        let hint = "输入 nihao，按空格选出「你好」" as NSString
+        hint.draw(at: CGPoint(x: origin.x + 9, y: origin.y + 2),
+                  withAttributes: [.font: NSFont.systemFont(ofSize: 15),
+                                   .foregroundColor: TrialPalette.soft])
     }
 
     private func textInputCaretRect(at characterIndex: Int) -> NSRect? {

@@ -206,9 +206,9 @@ BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$STAGE/Cont
 if [[ "$DISPLAY_NAME" != "cute power" \
    || "$BUNDLE_ID" != "io.github.sunpcm.cute-power" \
    || "$EXECUTABLE" != "CutePower" \
-   || "$VERSION" != "0.4.0" \
-   || "$BUILD_NUMBER" != "10" ]]; then
-  echo "错误：App 元数据不符合 cute power 0.4.0 (10) 的版本约定。" >&2
+   || "$VERSION" != "0.5.0" \
+   || "$BUILD_NUMBER" != "11" ]]; then
+  echo "错误：App 元数据不符合 cute power 0.5.0 (11) 的版本约定。" >&2
   exit 1
 fi
 

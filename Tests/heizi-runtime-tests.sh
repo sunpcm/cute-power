@@ -95,7 +95,7 @@ fi
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
       "$repo_root/Resources/Info.plist") ( $(/usr/libexec/PlistBuddy \
       -c 'Print :CFBundleVersion' "$repo_root/Resources/Info.plist") )" \
-      != "0.4.0 ( 10 )" ]]; then
+      != "0.5.0 ( 11 )" ]]; then
   print -u2 "heizi-runtime-tests: FAIL: app version and build number are not synchronized"
   exit 1
 fi
@@ -189,3 +189,22 @@ fi
 "$repo_root/Tests/piano-melody-controller-tests.sh"
 
 print "heizi-runtime-static-checks: PASS"
+
+swiftc -swift-version 5 -module-cache-path "$scratch/module-cache" \
+  "$repo_root/Sources/Core/FeedbackPolicy.swift" \
+  "$repo_root/Tests/feedback-policy-tests.swift" \
+  -o "$scratch/feedback-policy-tests"
+"$scratch/feedback-policy-tests"
+
+swiftc -swift-version 5 -module-cache-path "$scratch/module-cache" \
+  "$repo_root/Sources/App/AppDelegate.swift" \
+  "$repo_root/Sources/App/MenuBar.swift" \
+  "$repo_root/Sources/App/PianoMelodyController.swift" \
+  "$repo_root/Sources/App/Settings.swift" \
+  "$repo_root/Sources/App/Version.swift" \
+  "$repo_root/Sources/Core/"*.swift \
+  "$repo_root/Sources/Caret/"*.swift \
+  "$repo_root/Sources/UI/"*.swift \
+  "$repo_root/Tests/feedback-policy-app-tests.swift" \
+  -o "$scratch/feedback-policy-app-tests"
+"$scratch/feedback-policy-app-tests"

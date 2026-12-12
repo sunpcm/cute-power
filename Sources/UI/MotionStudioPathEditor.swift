@@ -125,7 +125,6 @@ struct MotionStudioPathEditor: View {
         Button(title) {
             finishMotionStudioFieldEditing()
             path = preset
-            notifyEdit()
         }
         .buttonStyle(PathPresetButtonStyle(theme: theme))
     }
@@ -378,7 +377,6 @@ struct MotionStudioPathEditor: View {
                 case .y: point.y = value
                 }
                 setPoint(anchor, to: point)
-                notifyEdit()
             }
         )
     }
@@ -404,13 +402,6 @@ struct MotionStudioPathEditor: View {
             path = MotionPath(start: path.start, control: clamped, end: path.end)
         case .end:
             path = MotionPath(start: path.start, control: path.control, end: clamped)
-        }
-    }
-
-    private func notifyEdit() {
-        onEditingChanged(true)
-        DispatchQueue.main.async {
-            onEditingChanged(false)
         }
     }
 

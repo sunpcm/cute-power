@@ -21,6 +21,7 @@ enum Settings {
         static let fixedColorHex = "fixedColorHex"
         static let shapeMode = "shapeMode"
         static let pianoMelodyEnabled = "pianoMelodyEnabled"
+        static let excludedBundleIDs = "excludedBundleIDs"
     }
 
     static var enabled: Bool {
@@ -66,5 +67,15 @@ enum Settings {
     static var presetIndex: Int {
         let name = presetName
         return presets.firstIndex { $0.name == name } ?? 0
+    }
+}
+
+extension Settings {
+    static func excludedBundleIDs(in defaults: UserDefaults = .standard) -> Set<String> {
+        Set((defaults.stringArray(forKey: Key.excludedBundleIDs) ?? []).filter { !$0.isEmpty })
+    }
+
+    static func saveExcludedBundleIDs(_ ids: Set<String>, in defaults: UserDefaults = .standard) {
+        defaults.set(ids.sorted(), forKey: Key.excludedBundleIDs)
     }
 }

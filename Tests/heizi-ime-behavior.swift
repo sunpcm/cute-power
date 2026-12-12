@@ -426,4 +426,5 @@ if window.makeFirstResponder(otherResponder) {
 }
 window.close()
 
+try testTrialWindow()
 print("本地 IME 合成行为验证全部通过。")

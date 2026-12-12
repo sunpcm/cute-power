@@ -87,6 +87,15 @@ struct HeiziCompositionLayer {
     let layer: MotionLayer
     let baseFrame: CGRect
     let image: CGImage?
+    let startsAt: TimeInterval
+    let endsAt: TimeInterval
+    let duration: TimeInterval
+    let sequence: [HeiziCompositionFrame]
+}
+
+struct HeiziCompositionFrame {
+    let image: CGImage
+    let endsAt: TimeInterval
 }
 
 struct HeiziComposition {
@@ -133,6 +142,7 @@ struct HeiziVisualState {
 
         let nextPhraseGesture = part == .head ? phraseGesture : nil
         let nextHeadEventID = part == .head ? headEventID : nil
+        var suppressOrdinaryHead = false
         if part == .head {
             if let nextHeadEventID,
                headEventBornAt[nextHeadEventID] != nil {
@@ -144,10 +154,8 @@ struct HeiziVisualState {
                 return
             }
 
-            if nextPhraseGesture == nil,
-               activePhraseCompositionIndex(at: now) != nil {
-                return
-            }
+            suppressOrdinaryHead = nextPhraseGesture == nil
+                && activePhraseCompositionIndex(at: now) != nil
         }
 
         let headAnchor = HeiziArtworkGeometry.pawPoint(
@@ -160,6 +168,9 @@ struct HeiziVisualState {
         var hasEligibleLayer = false
 
         for layer in settings.layers(for: part).prefix(MotionSettings.maximumLayers) {
+            // A phrase suppresses duplicate ordinary *static* heads, not an
+            // independently triggered image sequence.
+            guard !suppressOrdinaryHead || !layer.frames.isEmpty else { continue }
             let duration = Self.effectiveDuration(
                 of: layer,
                 part: part,
@@ -204,11 +215,38 @@ struct HeiziVisualState {
                   probability >= 1 || probabilityRoll(layer.id) < probability else {
                 continue
             }
+            let delay = Self.clampedDelay(layer.delay)
+            let startsAt = now + delay
+            let endsAt = layer.frames.isEmpty
+                ? startsAt + duration
+                : Self.sequenceBoundary(bornAt: now, delay: delay, seconds: duration)
+            var sequence: [HeiziCompositionFrame] = []
+            var elapsedMilliseconds = 0
+            for frame in layer.frames {
+                guard let image = theme?.image(for: frame.id) else { break }
+                elapsedMilliseconds += frame.holdMilliseconds
+                sequence.append(HeiziCompositionFrame(
+                    image: image,
+                    endsAt: Self.sequenceBoundary(
+                        bornAt: now, delay: delay,
+                        seconds: Double(elapsedMilliseconds) / 1000
+                    )
+                ))
+            }
+            // Never substitute built-in artwork or another frame when a
+            // sequence's assets cannot all be resolved at trigger time.
+            guard sequence.count == layer.frames.count else { continue }
             snapshots.append(
                 HeiziCompositionLayer(
                     layer: layer,
                     baseFrame: baseFrame,
-                    image: theme?.image(for: layer.id)
+                    image: sequence.isEmpty ? theme?.image(for: layer.id) : nil,
+                    startsAt: layer.frames.isEmpty ? startsAt : Self.sequenceBoundary(
+                        bornAt: now, delay: delay, seconds: 0
+                    ),
+                    endsAt: endsAt,
+                    duration: duration,
+                    sequence: sequence
                 )
             )
         }
@@ -220,23 +258,12 @@ struct HeiziVisualState {
         }
         guard !snapshots.isEmpty else { return }
         if part == .head && nextPhraseGesture != nil {
-            // A successful phrase begins a new head group. Any head still on
-            // screen belongs to an older event and must not draw underneath it.
-            compositions.removeAll {
-                $0.part == .head && now < $0.endAt
-            }
+            // Preserve the old static-head replacement policy without cutting
+            // off sequences that belong to earlier, independent triggers.
+            retireStaticHeads(at: now)
         }
         let endAt = snapshots.reduce(now) { latest, snapshot in
-            max(
-                latest,
-                now
-                    + Self.clampedDelay(snapshot.layer.delay)
-                    + Self.effectiveDuration(
-                        of: snapshot.layer,
-                        part: part,
-                        gentle: gentle
-                    )
-            )
+            max(latest, snapshot.endsAt)
         }
         compositions.append(
             HeiziComposition(
@@ -414,19 +441,24 @@ struct HeiziVisualState {
     private func renderedLayer(_ snapshot: HeiziCompositionLayer,
                                composition: HeiziComposition,
                                at now: TimeInterval) -> HeiziRenderedLayer? {
-        let delay = Self.clampedDelay(snapshot.layer.delay)
-        let duration = Self.effectiveDuration(
-            of: snapshot.layer,
-            part: composition.part,
-            gentle: composition.gentle
-        )
+        let duration = snapshot.duration
         guard duration > 0 else { return nil }
 
-        let startsAt = composition.bornAt + delay
-        let endsAt = startsAt + duration
-        guard now >= startsAt, now < endsAt else { return nil }
+        guard now >= snapshot.startsAt, now < snapshot.endsAt else { return nil }
+        let image: CGImage?
+        if snapshot.sequence.isEmpty {
+            image = snapshot.image
+        } else {
+            // Half-open intervals: at the exact boundary use the next image.
+            // Compare absolute times rather than subtracting bornAt and
+            // rounding a potentially cancelled floating-point millisecond.
+            guard let frame = snapshot.sequence.first(where: { now < $0.endsAt }) else {
+                return nil
+            }
+            image = frame.image
+        }
 
-        let age = max(0, now - startsAt)
+        let age = max(0, now - snapshot.startsAt)
         let progress = min(max(age / duration, 0), 1)
         let offset = snapshot.layer.path.offset(
             at: snapshot.layer.positionEasing.parameter(at: progress)
@@ -486,6 +518,9 @@ struct HeiziVisualState {
             gentle: composition.gentle
         )
         let reveal: CGFloat?
+        // Sequence images replace only the artwork. Classic and phrase
+        // reveals continue to use the same whole-layer progress as the path,
+        // scale and opacity; a partially clipped final frame is intentional.
         switch phraseGesture {
         case .halfPeek:
             reveal = Self.halfPeekReveal(at: progress)
@@ -506,7 +541,7 @@ struct HeiziVisualState {
                 && (phraseGesture != nil || snapshot.layer.effect != .classic)
                 ? Self.completeHeadDisplayPhase
                 : CGFloat(progress),
-            image: snapshot.image,
+            image: image,
             effect: snapshot.layer.effect,
             reveal: reveal,
             usesCustomOpacity: snapshot.layer.opacityKeyframes != nil,
@@ -694,11 +729,45 @@ struct HeiziVisualState {
     private static func effectiveDuration(of layer: MotionLayer,
                                           part: MotionPart,
                                           gentle: Bool) -> TimeInterval {
-        let duration = max(0, layer.duration)
-        guard part == .paw, gentle, layer.effect == .classic else {
+        let duration = max(0, layer.playbackDuration)
+        guard layer.frames.isEmpty, part == .paw, gentle, layer.effect == .classic else {
             return duration
         }
         return duration * gentleClassicDurationScale
+    }
+
+    private static func sequenceBoundary(bornAt: TimeInterval,
+                                         delay: TimeInterval,
+                                         seconds: TimeInterval) -> TimeInterval {
+        // Runtime clocks use positive uptime. In the studio, the composition
+        // is reconstructed at negative bornAt and sampled at zero; sum the
+        // offsets first and absorb only cancellation noise at that origin.
+        if bornAt < 0 {
+            let offset = delay + seconds
+            let boundary = bornAt + offset
+            return abs(boundary) <= 2 * max(bornAt.ulp, offset.ulp) ? 0 : boundary
+        }
+        return (bornAt + delay) + seconds
+    }
+
+    private mutating func retireStaticHeads(at now: TimeInterval,
+                                            keeping eventID: UInt64? = nil) {
+        compositions = compositions.compactMap { composition in
+            guard composition.part == .head, now < composition.endAt,
+                  eventID == nil || composition.headEventID != eventID else {
+                return composition
+            }
+            let remaining = composition.layers.filter {
+                !$0.sequence.isEmpty && now < $0.endsAt
+            }
+            guard let endAt = remaining.map(\.endsAt).max() else { return nil }
+            return HeiziComposition(
+                part: composition.part, bornAt: composition.bornAt, endAt: endAt,
+                caret: composition.caret, canvas: composition.canvas,
+                gentle: composition.gentle, layers: remaining,
+                phraseGesture: composition.phraseGesture, headEventID: composition.headEventID
+            )
+        }
     }
 
     private static func effectivePawSize(_ size: Double,
@@ -750,14 +819,9 @@ struct HeiziVisualState {
             merged = current
         }
         if merged != nil {
-            // Upgrading the event replaces any other active ordinary heads.
-            // Keep this event's original composition so its timeline does not
-            // restart, then apply the merged gesture in place.
-            compositions.removeAll {
-                $0.part == .head
-                    && now < $0.endAt
-                    && $0.headEventID != eventID
-            }
+            // Retire other static heads, but keep independent sequences.
+            // Apply the merged gesture in place without restarting this event.
+            retireStaticHeads(at: now, keeping: eventID)
         }
         guard let currentIndex = compositions.firstIndex(where: {
             $0.part == .head

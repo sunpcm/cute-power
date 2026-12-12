@@ -4,8 +4,18 @@ import SwiftUI
 
 @main
 enum MotionStudioResilienceTests {
+    // Only the opt-in menu integration run may take desktop focus.
+    private static let activate = ProcessInfo.processInfo.environment["STUDIO_TEST_ACTIVATE"] == "1"
+
     @MainActor
     static func main() throws {
+        _ = NSApplication.shared
+        if activate {
+            NSApp.setActivationPolicy(.accessory)
+            NSApp.finishLaunching()
+        } else {
+            NSApp.setActivationPolicy(.prohibited)
+        }
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "cute-power-studio-resilience-\(UUID().uuidString)",
@@ -17,6 +27,12 @@ enum MotionStudioResilienceTests {
         )
         defer { try? FileManager.default.removeItem(at: root) }
 
+        try testEditHistory(root: root)
+        try testWindowHistoryAndLayout(root: root)
+        try testThemeProtection(root: root)
+        try testWarningRecovery(root: root)
+        try testConcurrentThemeRecovery(root: root)
+        try testPlaybackTools(root: root)
         try testAutosaveFailureRetainsDraftAndRetries(root: root)
         try testNavigationAndThemeActionsKeepFailedDraft(root: root)
         testWindowCloseRequiresExplicitChoice(root: root)
@@ -27,6 +43,471 @@ enum MotionStudioResilienceTests {
         try testTimeUnitInput(root: root)
         try testPreviewProbabilityCycles(root: root)
         print("motion-studio-resilience-tests: PASS")
+    }
+
+    @MainActor
+    private static func testWindowHistoryAndLayout(root: URL) throws {
+        let oldMenu = NSApp.mainMenu
+        if activate { MenuBarController.installApplicationMenu() }
+        defer { if activate { NSApp.mainMenu = oldMenu } }
+        let store = MotionThemeStore(directory: root.appendingPathComponent("menu"))
+        let studio = MotionStudioWindow(store: store, onTryTyping: {})
+        let window = studio.makeWindowIfNeeded()
+        if activate {
+            window.alphaValue = 0
+            studio.show()
+            // Process the normal AppKit activation events. The application's
+            // menu and its nil targets must resolve through the real key window.
+            let deadline = Date().addingTimeInterval(2)
+            while NSApp.keyWindow !== window && Date() < deadline {
+                if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.02),
+                                               inMode: .default, dequeue: true) {
+                    NSApp.sendEvent(event)
+                }
+            }
+            require(NSApp.keyWindow === window, "AppKit focused the real studio window")
+        }
+        defer { window.orderOut(nil) }
+        let content = try require(window.contentView, "hosting view")
+        window.setContentSize(NSSize(width: 960, height: 608))
+        func views(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(views)
+        }
+        func checkLayout(_ name: String) throws {
+            runMainLoop(for: 0.12)
+            content.layoutSubtreeIfNeeded()
+            require(content.bounds.size == NSSize(width: 960, height: 608),
+                    "studio fits minimum size \(name) \(content.bounds)")
+            let canvas = try require(views(content).compactMap { $0 as? MotionStudioCanvasNSView }.first,
+                                     "real production canvas")
+            require(canvas.bounds.width >= 470 && canvas.bounds.height >= 250,
+                    "minimum editor preserves usable canvas \(canvas.bounds)")
+            if let path = ProcessInfo.processInfo.environment["STUDIO_TEST_ARTIFACTS"] {
+                let bitmap = try require(content.bitmapImageRepForCachingDisplay(in: content.bounds), "bitmap")
+                content.cacheDisplay(in: content.bounds, to: bitmap)
+                try require(bitmap.representation(using: .png, properties: [:]), "render")
+                    .write(to: URL(fileURLWithPath: path).appendingPathComponent("\(name).png"))
+            }
+        }
+        func key(_ redo: Bool, viaMenu: Bool = false) throws {
+            let event = try require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: redo ? [.command, .shift] : [.command], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: redo ? "Z" : "z",
+                charactersIgnoringModifiers: redo ? "Z" : "z", isARepeat: false, keyCode: 6),
+                "menu key event")
+            if activate {
+                let menu = try require(NSApp.mainMenu, "application menu")
+                let edit = try require(menu.item(at: 1)?.submenu, "edit menu")
+                edit.update()
+                let item = try require(edit.item(at: redo ? 1 : 0), "edit action")
+                require(item.target == nil && item.isEnabled && item.keyEquivalent.lowercased() == "z" &&
+                        item.keyEquivalentModifierMask == event.modifierFlags,
+                        "edit action enabled with matching modifiers")
+                if viaMenu {
+                    edit.performActionForItem(at: redo ? 1 : 0)
+                } else {
+                    NSApp.sendEvent(event)
+                }
+            } else {
+                // Exercise the actual NSWindow and native field editor locally.
+                // Never post a key to the application or redirect a menu target.
+                require(!viaMenu && !window.isVisible && !window.isKeyWindow,
+                        "offscreen shortcut requires a hidden non-key window")
+                require(window.performKeyEquivalent(with: event), "studio handled offscreen shortcut")
+            }
+            runMainLoop(for: 0.04)
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        try checkLayout("light")
+        let model = studio.model
+        let id = try require(model.selectedLayerID, "menu layer")
+        model.updateLayer(id: id) { $0.size = 41 }
+        require(studio.commitPendingEdits(), "commit before menu")
+        _ = window.makeFirstResponder(nil)
+        try key(false)
+        require(model.settings.pawSize == 19, "command-Z reaches studio history")
+        try key(true)
+        require(model.settings.pawSize == 41, "shift-command-Z redoes studio edit")
+
+        if activate {
+            try key(false, viaMenu: true)
+            require(model.settings.pawSize == 19, "menu undo resolves to studio window")
+            try key(true, viaMenu: true)
+            require(model.settings.pawSize == 41, "menu redo resolves to studio window")
+        }
+        let field = try require(views(content).compactMap { $0 as? NSTextField }
+            .first { $0.isEditable && $0.isEnabled }, "numeric field")
+        field.selectText(nil)
+        let editor = try require(window.firstResponder as? NSTextView, "native field editor")
+        let original = editor.string
+        editor.insertText("83", replacementRange: NSRange(location: 0, length: original.utf16.count))
+        editor.breakUndoCoalescing()
+        runMainLoop(for: 0.03)
+        try key(false)
+        require(editor.string == original && model.settings.pawSize == 41 && !model.canRedoEdit,
+                "numeric editor consumes text undo")
+        try key(true)
+        require(editor.string == "83" && model.settings.pawSize == 41, "numeric editor consumes text redo")
+        if activate {
+            try key(false, viaMenu: true)
+            require(editor.string == original, "menu undo targets numeric editor")
+            try key(true, viaMenu: true)
+            require(editor.string == "83", "menu redo targets numeric editor")
+        }
+        require(studio.commitPendingEdits() && model.settings != MotionSettings(pawSize: 41),
+                "numeric field commits before switching")
+        try key(false)
+        require(model.settings == MotionSettings(pawSize: 41), "committed number is a studio step")
+        let files = try makePNGs(root: root)
+        require(model.replaceSequence(for: id, with: files), "layout sequence")
+        window.appearance = NSAppearance(named: .darkAqua)
+        try checkLayout("sequence-dark")
+        try Data("broken".utf8).write(to: root.appendingPathComponent("menu/state.json"))
+        store.retryLoad()
+        require(store.loadWarning != nil, "warning layout fixture")
+        try checkLayout("warning")
+        if activate {
+            print("studio: 960x608 light/dark/warning, AppKit shortcuts, menus and native text undo/redo PASS")
+        } else {
+            require(!window.isVisible && !window.isKeyWindow, "layout checks remained offscreen")
+            print("studio: offscreen 960x608 light/dark/warning, window shortcuts and native text undo/redo PASS")
+        }
+    }
+
+    private static func makePNGs(root: URL) throws -> [URL] {
+        try [2, 10].map { number in
+            let bitmap = try require(NSBitmapImageRep(bitmapDataPlanes: nil,
+                pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0), "test bitmap")
+            let pixels = try require(bitmap.bitmapData, "test pixels")
+            for y in 0..<4 {
+                for x in 0..<4 {
+                    let offset = y * bitmap.bytesPerRow + x * 4
+                    pixels[offset] = number == 2 ? 255 : 0
+                    pixels[offset + 1] = 0
+                    pixels[offset + 2] = number == 2 ? 0 : 255
+                    pixels[offset + 3] = 255
+                }
+            }
+            let url = root.appendingPathComponent("frame-\(number).png")
+            try require(bitmap.representation(using: .png, properties: [:]), "test png").write(to: url)
+            return url
+        }
+    }
+
+    private static func testEditHistory(root: URL) throws {
+        let directory = root.appendingPathComponent("history")
+        let store = MotionThemeStore(directory: directory)
+        let model = MotionStudioModel(store: store)
+        let id = try require(model.selectedLayerID, "edit layer")
+        let initial = model.settings
+        model.setContinuousEditing(true)
+        for size in 20...50 {
+            model.updateLayer(id: id) { $0.size = Double(size) }
+            if size == 35 { require(model.commitPendingSettings(), "autosave during gesture") }
+        }
+        model.setContinuousEditing(false)
+        model.updateLayer(id: id) { $0.path = .rise }
+        require(model.undoEdit() && model.selectedLayer?.size == 50, "discrete edit after drag")
+        require(model.undoEdit() && model.settings == initial && !model.canUndoEdit,
+                "drag including autosave undoes as one")
+        require(model.redoEdit() && model.redoEdit() && model.selectedLayer?.path == .rise,
+                "two redos")
+        require(model.undoEdit(), "undo to branch")
+        model.updateLayer(id: id) { $0.size = 50 }
+        require(model.canRedoEdit, "no-op leaves redo intact")
+        model.updateLayer(id: id) { $0.size = 33 }
+        require(!model.canRedoEdit, "new branch invalidates redo")
+
+        let files = try makePNGs(root: root)
+        model.replaceImage(for: id, with: files[1])
+        let still = try store.themeData()
+        require(model.replaceSequence(for: id, with: files.reversed()), "import PNGs")
+        let frames = try require(model.selectedLayer?.frames, "sequence frames")
+        require(frames.count == 2 && model.imageName(for: frames[0].id) == files[0].lastPathComponent,
+                "natural frame order")
+        let rawSequence = try store.themeData()
+        require(model.updateFrameHold(layerID: id, frameID: frames[0].id, milliseconds: 333),
+                "edit hold")
+        require(model.moveFrame(layerID: id, frameID: frames[0].id, offset: 1), "move frame")
+        require(model.commitPendingSettings(), "commit frames")
+        let reordered = try store.themeData()
+        require(model.duplicateSelectedLayer(), "duplicate sequence")
+        let copy = try require(model.selectedLayer, "selected copy")
+        require(copy.id != id && model.selectedLayerIndex == 1 &&
+                Set(copy.frames.map(\.id)).isDisjoint(with: frames.map(\.id)) &&
+                copy.frames.map(\.holdMilliseconds) == [100, 333], "independent selected copy")
+        let doubled = try store.themeData()
+        require(model.deleteSelectedLayer() && model.selectedLayerID == id &&
+                model.commitPendingSettings(), "delete selects surviving layer")
+        for file in files { try FileManager.default.removeItem(at: file) }
+
+        func expectDocument(_ data: Data, _ message: String) throws {
+            let saved = try store.themeData()
+            require(saved == data && model.settings == store.settings, message)
+        }
+        require(model.undoEdit() && model.selectedLayerID == copy.id, "restore deleted selection")
+        try expectDocument(doubled, "deleted PNGs survive source and stored file removal")
+        require(model.undoEdit() && model.selectedLayerID == id, "undo copy")
+        try expectDocument(reordered, "copy leaves source intact")
+        require(model.undoEdit() && model.undoEdit(), "undo frame order and hold")
+        try expectDocument(rawSequence, "frame identities, bytes and timing")
+        require(model.undoEdit(), "undo sequence import")
+        try expectDocument(still, "restore replaced static image")
+        for _ in 0..<5 { require(model.redoEdit(), "redo forward through deletion") }
+        try expectDocument(reordered, "redo recovers whole portable sequence")
+        let persisted = try MotionThemeStore(directory: directory).themeData()
+        require(persisted == reordered && !store.canRestorePreviousTheme,
+                "edit history neither consumes nor creates persistent recovery")
+        model.restoreImage(for: id)
+        require(model.image(for: id) == nil && model.undoEdit(), "restore default artwork is reversible")
+        try expectDocument(reordered, "undo restore reinstates every PNG")
+        for _ in 1..<8 { require(model.duplicateSelectedLayer(), "duplicate to capacity") }
+        require(!model.canAddLayer && !model.duplicateSelectedLayer() && !model.addLayer()
+                && model.layers.count == 8, "layer cap applies to new and duplicate")
+
+        var history = MotionStudioHistory()
+        let large = Data(repeating: 1, count: 25 * 1024 * 1024)
+        let snapshot = MotionStudioHistory.Snapshot(settings: initial, part: .paw,
+                                                     selection: [:], document: large)
+        for _ in 0..<10 { history.record(snapshot) }
+        require(history.byteCount == snapshot.cost * 3 &&
+                history.byteCount <= MotionStudioHistory.maximumBytes, "shared undo/redo byte ceiling")
+        history.didRestore(redoing: false, inverse: snapshot)
+        require(history.byteCount == snapshot.cost * 3 && history.canRedo, "redo shares budget")
+        let small = MotionStudioHistory.Snapshot(settings: initial, part: .paw,
+                                                selection: [:], document: nil)
+        for _ in 0..<90 { history.record(small) }
+        require(history.byteCount == small.cost * MotionStudioHistory.maximumSteps &&
+                !history.canRedo, "step limit")
+        print("studio: drag, branching, full asset history, copy, capacity and budgets PASS")
+    }
+
+    private static func testThemeProtection(root: URL) throws {
+        let store = MotionThemeStore(directory: root.appendingPathComponent("protected"))
+        let studio = MotionStudioWindow(store: store, onTryTyping: {})
+        let model = studio.model
+        let files = try makePNGs(root: root)
+        let id = try require(model.selectedLayerID, "protected layer")
+        let fresh = try MotionThemeStore.originalThemeData()
+        let file = root.appendingPathComponent("B.cutepower")
+        try fresh.write(to: file)
+        let bundleRoot = root.appendingPathComponent("Studio.bundle")
+        let contents = bundleRoot.appendingPathComponent("Contents")
+        let themes = contents.appendingPathComponent("Resources/BuiltInThemes")
+        try FileManager.default.createDirectory(at: themes, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleIdentifier": "local.cute-power.studio-test", "CFBundlePackageType": "BNDL"
+        ], format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+        try fresh.write(to: themes.appendingPathComponent("comboFirework.cutepower"))
+        let bundle = try require(Bundle(url: bundleRoot), "test bundle")
+        var captured: [Data] = []
+        var blocked = true
+        model.onBeforeThemeSwitch = { data in
+            captured.append(data)
+            if blocked { throw NSError(domain: "test", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "保护副本写入失败"]) }
+        }
+        require(model.replaceSequence(for: id, with: files), "ordinary edits bypass protection")
+        model.updateLayer(id: id) { $0.size = 45 }
+        require(studio.commitPendingEdits() && studio.window == nil, "headless draft flush")
+        let original = try store.themeData()
+        require(captured.isEmpty, "no protection for autosave")
+        do {
+            try model.applyThemeData(fresh)
+            require(false, "apply must propagate a protection error")
+        } catch {
+            require(error.localizedDescription == "保护副本写入失败", "concrete error reaches caller")
+        }
+        model.importTheme(from: file)
+        require(model.feedback?.message.contains("保护副本写入失败") == true, "file error shown")
+        require(!model.applyBuiltInTheme(.comboFirework, in: bundle) &&
+                model.feedback?.message.contains("保护副本写入失败") == true, "preset error shown")
+        let afterFailure = try store.themeData()
+        require(captured == [original, original, original] && original == afterFailure &&
+                !store.canRestorePreviousTheme && model.selectedPart == .paw,
+                "failure before mutation receives complete PNGs and preserves live state")
+        require(model.undoEdit() && model.selectedLayer?.size == 19 && model.redoEdit(),
+                "failed switches add no history")
+        blocked = false
+        try model.applyThemeData(fresh)
+        require(captured.count == 4 && captured.last == original && store.canRestorePreviousTheme,
+                "successful apply protects current theme")
+        require(model.undoEdit() && model.redoEdit() && captured.count == 4 &&
+                store.canRestorePreviousTheme, "undo and redo bypass protection and retain previous")
+        blocked = true
+        model.restorePreviousTheme()
+        require(captured.last == fresh && model.feedback?.message.contains("保护副本写入失败") == true &&
+                store.canRestorePreviousTheme && model.settings == MotionSettings(),
+                "failed normal restore keeps single-use snapshot")
+        blocked = false
+        model.restorePreviousTheme()
+        let restored = try store.themeData()
+        require(restored == original && captured.count == 6 && !store.canRestorePreviousTheme,
+                "successful normal restore protects current and consumes snapshot")
+        require(model.undoEdit() && model.redoEdit() && !store.canRestorePreviousTheme &&
+                captured.count == 6, "history cannot resurrect a consumed snapshot")
+        model.importTheme(from: file)
+        require(captured.last == original && model.feedback?.kind == .success, "file import protected")
+        model.updateLayer(id: id) { $0.size = 40 }
+        require(model.applyBuiltInTheme(.comboFirework, in: bundle) && captured.count == 8 &&
+                model.selectedPart == .head, "preset protected after draft")
+        let archived = MotionThemeStore(directory: root.appendingPathComponent("archived"))
+        try archived.importTheme(data: captured[7])
+        require(archived.settings.pawSize == 40 && model.undoEdit() && model.selectedPart == .paw &&
+                model.selectedLayer?.size == 40, "archive and undo include last pending value")
+        print("studio: all four protection routes, failures and one-shot recovery PASS")
+    }
+
+    private static func testWarningRecovery(root: URL) throws {
+        let directory = root.appendingPathComponent("warning")
+        let state = directory.appendingPathComponent("state.json")
+        let seeded = MotionThemeStore(directory: directory)
+        try seeded.update(MotionSettings(pawSize: 36))
+        let previous = try Data(contentsOf: state)
+        let broken = Data("broken state".utf8)
+        try broken.write(to: state)
+        let store = MotionThemeStore(directory: directory)
+        let model = MotionStudioModel(store: store)
+        model.onBeforeThemeSwitch = { _ in require(false, "no archiving a broken theme") }
+        require(store.loadWarning != nil && !model.addLayer(), "warning blocks editing")
+        model.retryLoad()
+        let stillBroken = try Data(contentsOf: state)
+        require(store.loadWarning != nil && stillBroken == broken, "retry leaves bad files untouched")
+        try previous.write(to: state)
+        model.retryLoad()
+        require(store.loadWarning == nil && model.settings.pawSize == 36,
+                "repaired file reloads into studio")
+        let id = try require(model.selectedLayerID, "recovered layer")
+        model.updateLayer(id: id) { $0.size = 38 }
+        try broken.write(to: state)
+        require(!model.commitPendingSettings() && store.loadWarning != nil, "failure mid-edit")
+        model.recoverAsNew()
+        require(model.hasUnsavedChanges && model.settings.pawSize == 38, "pending draft protected")
+        try previous.write(to: state)
+        model.retryLoad()
+        require(model.hasUnsavedChanges && model.settings.pawSize == 38 &&
+                model.retryPendingSettings(), "repair preserves retryable draft")
+
+        let files = try makePNGs(root: root)
+        let imported = MotionThemeStore(directory: root.appendingPathComponent("damaged-source"))
+        try imported.replaceSequence(for: id, with: files)
+        try store.importTheme(data: imported.themeData())
+        let images = directory.appendingPathComponent("images")
+        let image = try require(FileManager.default.contentsOfDirectory(at: images,
+            includingPropertiesForKeys: nil).first, "current PNG file")
+        try broken.write(to: image)
+        let damaged = MotionStudioModel(store: MotionThemeStore(directory: directory))
+        damaged.onBeforeThemeSwitch = { _ in require(false, "broken restore skips protection") }
+        require(damaged.store.loadWarning != nil && damaged.canRestorePreviousTheme,
+                "damaged PNG retains recovery option")
+        damaged.restorePreviousTheme()
+        require(damaged.store.loadWarning == nil && damaged.settings.pawSize == 38 &&
+                !damaged.canRestorePreviousTheme && !damaged.canUndoEdit, "recover previous safely")
+        try broken.write(to: state)
+        let fresh = MotionStudioModel(store: MotionThemeStore(directory: directory))
+        fresh.onBeforeThemeSwitch = { _ in require(false, "backup and new skips protection") }
+        fresh.recoverAsNew()
+        require(fresh.store.loadWarning == nil && fresh.settings == MotionSettings(),
+                "explicit backup and new refreshes model")
+        print("studio: damaged file, retry, pending draft, previous and backup/new PASS")
+    }
+
+    private static func testConcurrentThemeRecovery(root: URL) throws {
+        let directory = root.appendingPathComponent("concurrent")
+        let original = MotionThemeStore(directory: directory)
+        try original.update(MotionSettings(pawSize: 32))
+        let editor = MotionStudioModel(store: original)
+        let id = try require(editor.selectedLayerID, "concurrent layer")
+        editor.updateLayer(id: id) { $0.size = 48 }
+
+        // Deliberately reuse the layer ID. Settings-only retries must never
+        // silently convert another writer's new sequence into a static layer.
+        let source = MotionThemeStore(directory: root.appendingPathComponent("new-v4"))
+        try source.replaceSequence(for: id, with: makePNGs(root: root))
+        let other = MotionThemeStore(directory: directory)
+        try other.importTheme(data: source.themeData())
+        let expected = try other.themeData()
+        let manifest = directory.appendingPathComponent("state.json")
+        let state = try Data(contentsOf: manifest)
+        require(!editor.commitPendingSettings() && original.loadWarning != nil,
+                "foreign theme blocks autosave")
+        editor.retryLoad()
+        require(original.loadWarning != nil && original.settings.pawSize == 32 &&
+                editor.hasUnsavedChanges && editor.settings.pawSize == 48 &&
+                !editor.retryPendingSettings() && !editor.undoEdit(),
+                "retry cannot attach A's draft to B's theme")
+        let persisted = try MotionThemeStore(directory: directory).themeData()
+        let unchanged = try Data(contentsOf: manifest)
+        require(state == unchanged && expected == persisted, "no manifest or PNG overwritten")
+        editor.discardPendingSettings()
+        require(!editor.hasUnsavedChanges && original.loadWarning != nil,
+                "explicit discard does not write the stale theme")
+        editor.retryLoad()
+        let current = try original.themeData()
+        require(original.loadWarning == nil && current == expected && !editor.canUndoEdit &&
+                editor.selectedLayer?.frames.count == 2 &&
+                editor.selectedLayer?.frames.allSatisfy { editor.image(for: $0.id) != nil } == true,
+                "reload after discard adopts the other instance's full v4 theme")
+        print("studio: concurrent writer, protected draft retry and explicit discard PASS")
+    }
+
+    private static func testPlaybackTools(root: URL) throws {
+        let store = MotionThemeStore(directory: root.appendingPathComponent("inspection"))
+        var a = MotionLayer(part: .paw), b = MotionLayer(part: .paw)
+        a.appearanceProbability = 0
+        a.delay = 0.15
+        b.duration = 2
+        var settings = MotionSettings()
+        settings.setLayers([a, b], for: .paw)
+        try store.update(settings)
+        try store.replaceSequence(for: a.id, with: makePNGs(root: root))
+        let model = MotionStudioModel(store: store)
+        model.updateLayer(id: a.id) {
+            $0.frames[0].holdMilliseconds = 1
+            $0.frames[1].holdMilliseconds = 250
+        }
+        require(model.commitPendingSettings(), "save inspection fixture")
+        let original = try store.themeData()
+        let layer = try require(model.selectedLayer, "inspection layer")
+        let canvas = MotionStudioCanvasNSView()
+        canvas.configure(part: .paw, settings: model.settings, store: store, background: .ink, zoom: 1)
+        let clock = MotionStudioPlaybackController(mode: .all)
+        defer { clock.stopClock() }
+        let bounds = CGRect(x: 0, y: 0, width: 500, height: 300)
+        clock.attach(canvas)
+        clock.select(duration: 2)
+        clock.toggle(duration: 2)
+        require(clock.isPlaying && clock.progress == 0, "first group playback begins at zero")
+        clock.advance(by: 0.2)
+        clock.pause()
+        clock.advance(by: 1)
+        require(clock.progress == 0.1 && canvas.makeVisualState(in: bounds).renderedLayers(at: 0).count == 2,
+                "all bypasses even zero probability and pause freezes")
+        clock.mode = .probability
+        require(canvas.makeVisualState(in: bounds).renderedLayers(at: 0).map(\.layerID) == [b.id],
+                "actual probability uses production filtering")
+        clock.toggle(duration: 2)
+        clock.advance(by: 0.2)
+        require(clock.progress == 0.2, "resume continues")
+        clock.loops = false
+        clock.advance(by: 2)
+        require(!clock.isPlaying && clock.progress == 1 &&
+                canvas.makeVisualState(in: bounds).renderedLayers(at: 0).isEmpty,
+                "single playback stops at scene end")
+        clock.replay(duration: 2)
+        require(clock.progress == 0 && clock.isPlaying, "replay resets")
+        for index in layer.frames.indices {
+            clock.inspectFrame(index, in: layer, duration: 2)
+            let visible = canvas.makeVisualState(in: bounds).renderedLayers(at: 0)
+            require(!clock.isPlaying && clock.frameIndex(in: layer) == index && visible.count == 1 &&
+                    visible[0].layerID == a.id && visible[0].image === model.image(for: layer.frames[index].id),
+                    "inspect exact PNG in isolated layer with delay and unequal holds")
+        }
+        let unchanged = try store.themeData()
+        require(original == unchanged && canvas.settings == model.settings, "debug state never persists")
+        print("studio: first play, pause, resume, single play, filtering and 1 ms PNG inspection PASS")
     }
 
     private static func testAutosaveFailureRetainsDraftAndRetries(
@@ -51,6 +532,8 @@ enum MotionStudioResilienceTests {
             require(false, "autosave exposes the real failure state")
             return
         }
+        require(!model.undoEdit() && model.canUndoEdit && !model.canRedoEdit,
+                "failed pending save cannot advance history")
         require(!model.retryPendingSettings(), "retry still fails while storage is blocked")
         require(model.layers.first?.size == 33, "failed retry keeps the same draft")
 
@@ -110,7 +593,8 @@ enum MotionStudioResilienceTests {
             return
         }
         studio.model.updateLayer(id: layerID) { $0.size = 51 }
-        studio.show()
+        _ = studio.makeWindowIfNeeded()
+        defer { studio.window?.orderOut(nil) }
 
         guard let window = studio.window else {
             require(false, "studio creates its actual NSWindow")

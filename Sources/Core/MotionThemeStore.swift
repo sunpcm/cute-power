@@ -1,5 +1,6 @@
 import Combine
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 
@@ -107,6 +108,14 @@ enum MotionPositionEasing: String, CaseIterable, Codable {
     }
 }
 
+struct MotionImageFrame: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var holdMilliseconds: Int = 100
+
+    static let countRange = 2...32
+    static let holdRange = 1...5000
+}
+
 struct MotionLayer: Identifiable, Codable, Equatable {
     var id: UUID
     var size: Double
@@ -120,6 +129,12 @@ struct MotionLayer: Identifiable, Codable, Equatable {
     var opacityKeyframes: [MotionKeyframe]?
     var scaleKeyframes: [MotionKeyframe]?
     var positionEasing: MotionPositionEasing
+    var frames: [MotionImageFrame]
+
+    var playbackDuration: Double {
+        frames.isEmpty ? duration
+            : frames.reduce(0.0) { $0 + Double($1.holdMilliseconds) } / 1000
+    }
 
     var usesCustomMotion: Bool {
         opacityKeyframes != nil || scaleKeyframes != nil || positionEasing != .linear
@@ -139,7 +154,8 @@ struct MotionLayer: Identifiable, Codable, Equatable {
         fadeOutFraction: Double = 0.32,
         opacityKeyframes: [MotionKeyframe]? = nil,
         scaleKeyframes: [MotionKeyframe]? = nil,
-        positionEasing: MotionPositionEasing = .linear
+        positionEasing: MotionPositionEasing = .linear,
+        frames: [MotionImageFrame] = []
     ) {
         self.id = id
         self.size = size
@@ -153,12 +169,13 @@ struct MotionLayer: Identifiable, Codable, Equatable {
         self.opacityKeyframes = opacityKeyframes
         self.scaleKeyframes = scaleKeyframes
         self.positionEasing = positionEasing
+        self.frames = frames
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, size, duration, delay, path, effect
         case appearanceProbability, fadeInFraction, fadeOutFraction
-        case opacityKeyframes, scaleKeyframes, positionEasing
+        case opacityKeyframes, scaleKeyframes, positionEasing, frames
     }
 
     init(from decoder: Decoder) throws {
@@ -182,7 +199,10 @@ struct MotionLayer: Identifiable, Codable, Equatable {
             scaleKeyframes: try container.decodeIfPresent([MotionKeyframe].self, forKey: .scaleKeyframes),
             positionEasing: container.contains(.positionEasing)
                 ? try container.decode(MotionPositionEasing.self, forKey: .positionEasing)
-                : .linear
+                : .linear,
+            frames: container.contains(.frames)
+                ? try container.decode([MotionImageFrame].self, forKey: .frames)
+                : []
         )
     }
 
@@ -199,6 +219,9 @@ struct MotionLayer: Identifiable, Codable, Equatable {
         try container.encode(fadeOutFraction, forKey: .fadeOutFraction)
         try container.encodeIfPresent(opacityKeyframes, forKey: .opacityKeyframes)
         try container.encodeIfPresent(scaleKeyframes, forKey: .scaleKeyframes)
+        if !frames.isEmpty {
+            try container.encode(frames, forKey: .frames)
+        }
         if positionEasing != .linear {
             try container.encode(positionEasing, forKey: .positionEasing)
         }
@@ -323,7 +346,7 @@ struct MotionSettings: Codable, Equatable {
 
     func sceneDuration(for part: MotionPart) -> Double {
         layers(for: part).map { layer in
-            layer.delay + layer.duration
+            layer.delay + layer.playbackDuration
         }.max() ?? 0
     }
 
@@ -333,9 +356,17 @@ struct MotionSettings: Codable, Equatable {
         }
     }
 
+    var usesFrameSequences: Bool {
+        MotionPart.allCases.contains { part in
+            layers(for: part).contains { !$0.frames.isEmpty }
+        }
+    }
+
     func validated() throws -> MotionSettings {
         let allLayers = MotionPart.allCases.flatMap { layers(for: $0) }
-        guard Set(allLayers.map(\.id)).count == allLayers.count else {
+        // Asset identities and layer identities share one namespace.
+        let allIDs = allLayers.flatMap { [$0.id] + $0.frames.map(\.id) }
+        guard Set(allIDs).count == allIDs.count else {
             throw MotionThemeError.invalidSettings
         }
 
@@ -345,7 +376,9 @@ struct MotionSettings: Codable, Equatable {
                 throw MotionThemeError.invalidSettings
             }
             for layer in partLayers {
-                guard layer.size.isFinite,
+                guard (layer.frames.isEmpty || MotionImageFrame.countRange.contains(layer.frames.count)),
+                      layer.frames.allSatisfy({ MotionImageFrame.holdRange.contains($0.holdMilliseconds) }),
+                      layer.size.isFinite,
                       layer.duration.isFinite,
                       layer.delay.isFinite,
                       Self.sizeRange(for: part).contains(layer.size),
@@ -438,8 +471,12 @@ enum MotionThemeError: LocalizedError {
     case noPreviousTheme
     case imageTooLarge
     case unsupportedImage
+    case unsupportedSequenceImage
+    case sequenceSizeMismatch
+    case sequencePixelBudgetExceeded
     case unreadableTheme
     case unreadableImage
+    case writeBusy
     case writeFailed
 
     var errorDescription: String? {
@@ -451,33 +488,51 @@ enum MotionThemeError: LocalizedError {
         case .noPreviousTheme: return "没有可恢复的上一份主题。"
         case .imageTooLarge: return "图片过大，请先缩小后再试。"
         case .unsupportedImage: return "只支持静态 PNG 或 JPEG 图片。"
+        case .unsupportedSequenceImage: return "帧序列只支持单帧 PNG 图片，不支持 JPEG、GIF、APNG 或损坏文件，请重新导出为静态 PNG。"
+        case .sequenceSizeMismatch: return "帧序列的原始图片像素尺寸不一致，请将所有帧按实际显示方向统一为相同宽高后重试。"
+        case .sequencePixelBudgetExceeded: return "帧序列总像素超出 3355 万像素限制，请缩小原图或减少帧数后重试。"
         case .unreadableTheme: return "无法读取主题文件。"
         case .unreadableImage: return "无法读取这张图片。"
+        case .writeBusy: return "另一处正在保存主题，请稍后重试。"
         case .writeFailed: return "无法保存主题，请检查磁盘空间和访问权限。"
         }
     }
 }
 
 final class MotionThemeStore: ObservableObject {
-    static let shared = MotionThemeStore(directory: MotionThemeStore.defaultDirectory)
+    static let shared = MotionThemeStore(
+        directory: legacyDefaultDirectory.deletingLastPathComponent()
+            .appendingPathComponent("MotionTheme-v4", isDirectory: true),
+        legacyDirectory: legacyDefaultDirectory
+    )
 
+    @Published private(set) var loadWarning: String?
     @Published private(set) var settings: MotionSettings
 
     private struct ImageRecord: Codable {
+        // Keep the historical wire key; in v4 this is the image asset ID
+        // (frame ID for sequences, layer ID for single-image layers).
         let layerID: UUID
         let fileName: String
         let displayName: String
     }
 
+    private typealias Asset = ThemeImageProcessor.NormalizedImage
+
     private struct ThemeSnapshot {
         let settings: MotionSettings
         let records: [UUID: ImageRecord]
-        let images: [UUID: CGImage]
+        let assets: [UUID: Asset]
     }
 
     private struct PreviousThemeSnapshot {
         let settings: MotionSettings
         let records: [UUID: ImageRecord]
+    }
+
+    // Decode this independently so a broken current layer cannot hide a valid rollback.
+    private struct RecoveryDocument: Decodable {
+        let previousTheme: PreviousThemeDocument
     }
 
     private struct PreviousThemeDocument: Codable {
@@ -614,6 +669,7 @@ final class MotionThemeStore: ObservableObject {
     }
 
     private struct ThemeImage: Codable {
+        // Same asset identity and wire key as ImageRecord.
         let layerID: UUID
         let name: String
         let data: Data
@@ -634,10 +690,11 @@ final class MotionThemeStore: ObservableObject {
     private static let themeFormat = "cute-power-motion-theme"
     private static let legacyVersion = 2
     private static let customMotionVersion = 3
-    private static let supportedVersions = 1...3
-    // State can hold two complete 16-layer manifests (including both tracks
-    // on every layer and image metadata). Retain a bounded read/write budget.
-    private static let maximumStateBytes = 256 * 1024
+    private static let sequenceVersion = 4
+    private static let supportedVersions = 1...4
+    // A v4 state may contain two complete manifests of up to 512 frame
+    // records each. Keep a bounded JSON budget for both snapshots.
+    private static let maximumStateBytes = 4 * 1024 * 1024
     private static let maximumSourceImageBytes = 16 * 1024 * 1024
     private static let maximumStoredImageBytes = 8 * 1024 * 1024
     private static let maximumThemeBytes = 32 * 1024 * 1024
@@ -647,41 +704,85 @@ final class MotionThemeStore: ObservableObject {
     private let fileManager = FileManager.default
     private let stateLock = NSRecursiveLock()
     private var imageRecords: [UUID: ImageRecord] = [:]
-    private var loadedImages: [UUID: CGImage] = [:]
+    private var loadedAssets: [UUID: Asset] = [:]
     private var previousTheme: PreviousThemeSnapshot?
+    private let legacyDirectory: URL?
+    private var failedSource: URL?
+    private var observedState: URL?
+    private var persistedData: Data?
+    private var imageStamps: [UUID: FileStamp] = [:]
+    private var portableCache: Data?
+    private var publishing = false
 
-    init(directory: URL) {
+    convenience init(directory: URL) {
+        self.init(directory: directory, legacyDirectory: nil)
+    }
+
+    init(directory: URL, legacyDirectory: URL?) {
         self.directory = directory.standardizedFileURL
+        self.legacyDirectory = legacyDirectory?.standardizedFileURL
         self.settings = MotionSettings()
-        loadPersistedState()
+        retryLoad()
     }
 
     var canRestorePreviousTheme: Bool {
         withStateLock { previousTheme != nil }
     }
 
+    private func requireWritable() throws {
+        guard !publishing else { throw MotionThemeError.writeBusy }
+        guard loadWarning == nil else { throw MotionThemeError.unreadableTheme }
+    }
+
     func update(_ settings: MotionSettings) throws {
-        let validated = try settings.validated()
-        var removedRecords: [ImageRecord] = []
         try withStateLock {
+            try requireWritable()
+            let validated = try settings.validated()
             guard validated != self.settings else { return }
-            let retainedIDs = Self.layerIDs(in: validated)
-            let nextRecords = imageRecords.filter { retainedIDs.contains($0.key) }
-            removedRecords = imageRecords.compactMap { layerID, record in
-                retainedIDs.contains(layerID) ? nil : record
+            // Edits may retime/reorder existing frames, never transfer their identities.
+            let oldOwners = Self.frameOwners(in: self.settings)
+            guard Self.layerIDs(in: validated).isDisjoint(with: oldOwners.keys) else {
+                throw MotionThemeError.invalidSettings
             }
-            let nextImages = loadedImages.filter { retainedIDs.contains($0.key) }
-            let document = stateDocument(
-                settings: validated,
-                records: nextRecords,
-                previousTheme: previousTheme
-            )
-            try persistState(document)
-            self.settings = validated
-            imageRecords = nextRecords
-            loadedImages = nextImages
+            for (frameID, owner) in Self.frameOwners(in: validated) {
+                guard oldOwners[frameID] == owner, loadedAssets[frameID] != nil else {
+                    throw MotionThemeError.invalidSettings
+                }
+            }
+            try commit(settings: validated, replacing: [], additions: [:], previous: previousTheme)
         }
-        removeStoredImagesIfUnreferenced(removedRecords)
+    }
+
+    @discardableResult
+    func duplicateLayer(id: UUID) throws -> UUID {
+        try withStateLock {
+            try requireWritable()
+            var next = settings
+            guard let part = MotionPart.allCases.first(where: {
+                next.layers(for: $0).contains { $0.id == id }
+            }) else { throw MotionThemeError.invalidSettings }
+            var layers = next.layers(for: part)
+            guard layers.count < MotionSettings.maximumLayers,
+                  let index = layers.firstIndex(where: { $0.id == id }) else {
+                throw MotionThemeError.invalidSettings
+            }
+            var copy = layers[index]
+            copy.id = UUID()
+            var additions: [UUID: Asset] = [:]
+            if copy.frames.isEmpty {
+                additions[copy.id] = loadedAssets[id]
+            }
+            for i in copy.frames.indices {
+                let original = copy.frames[i].id
+                guard let asset = loadedAssets[original] else { throw MotionThemeError.unreadableImage }
+                copy.frames[i].id = UUID()
+                additions[copy.frames[i].id] = asset
+            }
+            layers.insert(copy, at: index + 1)
+            next.setLayers(layers, for: part)
+            try commit(settings: next, replacing: [], additions: additions, previous: previousTheme)
+            return copy.id
+        }
     }
 
     func image(for part: MotionPart) -> CGImage? {
@@ -708,107 +809,173 @@ final class MotionThemeStore: ObservableObject {
         try restoreImage(for: first.id)
     }
 
-    func image(for layerID: UUID) -> CGImage? {
-        withStateLock { loadedImages[layerID] }
+    func image(for imageID: UUID) -> CGImage? {
+        withStateLock {
+            (loadedAssets[imageID] ?? loadedAssets[Self.thumbnailID(for: imageID, in: settings)])?.image
+        }
     }
 
-    func imageName(for layerID: UUID) -> String? {
-        withStateLock { imageRecords[layerID]?.displayName }
+    func imageName(for imageID: UUID) -> String? {
+        withStateLock {
+            imageRecords[imageID]?.displayName
+                ?? imageRecords[Self.thumbnailID(for: imageID, in: settings)]?.displayName
+        }
     }
 
     func replaceImage(for layerID: UUID, with url: URL) throws {
+        try withStateLock { try requireWritable() }
         guard withStateLock({ Self.layerIDs(in: settings).contains(layerID) }) else {
             throw MotionThemeError.invalidSettings
         }
+        let normalized = try ThemeImageProcessor.normalizeSource(
+            Self.readSourceImage(at: url),
+            displayName: Self.displayName(for: url, layerID: layerID)
+        )
+        try replaceLayerAssets(for: layerID, frames: [], assets: [(layerID, normalized)])
+    }
 
-        let sourceData: Data
+    func replaceSequence(for layerID: UUID, with urls: [URL]) throws {
+        try withStateLock { try requireWritable() }
+        guard MotionImageFrame.countRange.contains(urls.count),
+              withStateLock({ Self.layerIDs(in: settings).contains(layerID) }) else {
+            throw MotionThemeError.invalidSettings
+        }
+
+        // Limit cumulative *source* pixels during metadata inspection, before
+        // the thumbnail decoder runs. Only one source file is read at a time.
+        var budget = ThemeImageProcessor.SequenceBudget()
+        var frames: [MotionImageFrame] = []
+        var assets: [(UUID, ThemeImageProcessor.NormalizedImage)] = []
+        var totalBytes = 0
+        for url in urls {
+            let frame = MotionImageFrame()
+            let normalized = try autoreleasepool {
+                try ThemeImageProcessor.decodeSequencePNG(
+                    Self.readSourceImage(at: url),
+                    displayName: Self.displayName(for: url, layerID: frame.id),
+                    layerID: layerID,
+                    budget: &budget,
+                    requireCanonical: false,
+                    alwaysNormalize: true
+                )
+            }
+            totalBytes += normalized.pngData.count
+            guard totalBytes <= Self.maximumTotalImageBytes else {
+                throw MotionThemeError.imageTooLarge
+            }
+            frames.append(frame)
+            assets.append((frame.id, normalized))
+        }
+        try replaceLayerAssets(for: layerID, frames: frames, assets: assets)
+    }
+
+    func restoreImage(for layerID: UUID) throws {
+        try replaceLayerAssets(for: layerID, frames: [], assets: [])
+    }
+
+    private static func readSourceImage(at url: URL) throws -> Data {
         do {
-            sourceData = try Self.readFile(
-                at: url,
-                maximumBytes: Self.maximumSourceImageBytes
-            )
+            return try readFile(at: url, maximumBytes: maximumSourceImageBytes)
         } catch MotionThemeError.imageTooLarge {
             throw MotionThemeError.imageTooLarge
         } catch {
             throw MotionThemeError.unreadableImage
         }
+    }
 
-        let normalized = try ThemeImageProcessor.normalizeSource(
-            sourceData,
-            displayName: Self.displayName(for: url, layerID: layerID)
-        )
-        try prepareDirectories()
-        let fileName = Self.newFileName(for: layerID)
-        let imageURL = storedImageURL(fileName: fileName)
-        try writeAtomically(normalized.pngData, to: imageURL)
-
-        let oldRecord: ImageRecord?
-        do {
-            oldRecord = try withStateLock {
-                guard Self.layerIDs(in: settings).contains(layerID) else {
-                    throw MotionThemeError.invalidSettings
-                }
-                var records = imageRecords
-                var images = loadedImages
-                let old = records.updateValue(
-                    ImageRecord(
-                        layerID: layerID,
-                        fileName: fileName,
-                        displayName: normalized.displayName
-                    ),
-                    forKey: layerID
-                )
-                try ensureImageBudget(
-                    records: records,
-                    replacing: layerID,
-                    extraBytes: normalized.pngData.count
-                )
-                images[layerID] = normalized.image
-                let document = stateDocument(
-                    settings: settings,
-                    records: records,
-                    previousTheme: previousTheme
-                )
-                try persistState(document)
-                objectWillChange.send()
-                imageRecords = records
-                loadedImages = images
-                return old
+    // All image changes and the accompanying frame manifest commit together.
+    // Old files are reclaimed only after the new state has been persisted.
+    private func replaceLayerAssets(
+        for layerID: UUID,
+        frames: [MotionImageFrame],
+        assets: [(UUID, ThemeImageProcessor.NormalizedImage)]
+    ) throws {
+        try withStateLock {
+            try requireWritable()
+            var next = settings
+            guard let part = MotionPart.allCases.first(where: {
+                next.layers(for: $0).contains { $0.id == layerID }
+            }) else { throw MotionThemeError.invalidSettings }
+            var layers = next.layers(for: part)
+            guard let index = layers.firstIndex(where: { $0.id == layerID }) else {
+                throw MotionThemeError.invalidSettings
             }
-        } catch {
-            try? fileManager.removeItem(at: imageURL)
-            if let themeError = error as? MotionThemeError {
-                throw themeError
-            }
-            throw MotionThemeError.writeFailed
-        }
-        if let oldRecord {
-            removeStoredImagesIfUnreferenced([oldRecord])
+            layers[index].frames = frames
+            next.setLayers(layers, for: part)
+            if next == settings, assets.isEmpty, imageRecords[layerID] == nil { return }
+            try commit(settings: next, replacing: [layerID],
+                       additions: Dictionary(uniqueKeysWithValues: assets), previous: previousTheme)
         }
     }
 
-    func restoreImage(for layerID: UUID) throws {
-        guard withStateLock({ Self.layerIDs(in: settings).contains(layerID) }) else {
-            throw MotionThemeError.invalidSettings
+    // One transaction for settings, layer copies, replacements and portable imports.
+    // Only the manifest makes new files visible. Never mutate an existing asset.
+    private func commit(
+        settings next: MotionSettings, replacing: Set<UUID>,
+        additions: [UUID: Asset], previous: PreviousThemeSnapshot?
+    ) throws {
+        try requireWritable()
+        let retained = Self.imageIDs(in: next).subtracting(replacing)
+        var records = imageRecords.filter { retained.contains($0.key) }
+        var assets = loadedAssets.filter { retained.contains($0.key) }
+        for (id, asset) in additions {
+            records[id] = ImageRecord(layerID: id, fileName: Self.newFileName(for: id),
+                                      displayName: asset.displayName)
+            assets[id] = asset
         }
-        let oldRecord = try withStateLock { () -> ImageRecord? in
-            var records = imageRecords
-            guard let old = records.removeValue(forKey: layerID) else { return nil }
-            var images = loadedImages
-            images.removeValue(forKey: layerID)
-            let document = stateDocument(
-                settings: settings,
-                records: records,
-                previousTheme: previousTheme
-            )
-            try persistState(document)
-            objectWillChange.send()
-            imageRecords = records
-            loadedImages = images
-            return old
+        _ = try validateThemeManifest(settings: next, records: Array(records.values))
+        try Self.validateLoadedSequenceImages(assets, settings: next)
+        guard assets.values.reduce(0, { $0 + $1.pngData.count }) <= Self.maximumTotalImageBytes else {
+            throw MotionThemeError.imageTooLarge
         }
-        if let oldRecord {
-            removeStoredImagesIfUnreferenced([oldRecord])
+        let writer = try lockDirectory(directory, create: true)
+        defer { close(writer) }
+        try checkCurrentFiles()
+        var stamps = imageStamps.filter { retained.contains($0.key) }
+        var written: [URL] = []
+        do {
+            if !additions.isEmpty { try prepareDirectories() }
+            for (id, asset) in additions {
+                guard let record = records[id] else { throw MotionThemeError.invalidTheme }
+                let url = storedImageURL(fileName: record.fileName)
+                try writeAtomically(asset.pngData, to: url)
+                written.append(url)
+                stamps[id] = try Self.stamp(at: url)
+            }
+            try persistState(stateDocument(settings: next, records: records, previousTheme: previous))
+        } catch {
+            written.forEach { try? fileManager.removeItem(at: $0) }
+            throw error
+        }
+        var discarded = Array(imageRecords.values)
+        if let previousTheme { discarded += previousTheme.records.values }
+        install(ThemeSnapshot(settings: next, records: records, assets: assets),
+                previous: previous, stamps: stamps)
+        removeStoredImagesIfUnreferenced(discarded)
+    }
+
+    static func originalThemeData() throws -> Data {
+        try encode(ThemeDocument(format: themeFormat, version: legacyVersion,
+                                 settings: MotionSettings(), images: []))
+    }
+
+    // Data and CGImage are immutable here. History can retain a snapshot across
+    // file reclamation without re-reading or decoding the PNGs on every edit.
+    func themeData() throws -> Data {
+        try withStateLock {
+            guard loadWarning == nil else { throw MotionThemeError.unreadableTheme }
+            if let portableCache { return portableCache }
+            let images = try orderedRecords(imageRecords, for: settings).map { record -> ThemeImage in
+                guard let asset = loadedAssets[record.layerID] else { throw MotionThemeError.unreadableImage }
+                return ThemeImage(layerID: record.layerID, name: record.displayName, data: asset.pngData)
+            }
+            let data = try Self.encode(ThemeDocument(
+                format: Self.themeFormat, version: Self.version(for: settings),
+                settings: settings, images: images
+            ))
+            guard data.count <= Self.maximumThemeBytes else { throw MotionThemeError.imageTooLarge }
+            portableCache = data
+            return data
         }
     }
 
@@ -816,61 +983,11 @@ final class MotionThemeStore: ObservableObject {
         guard url.pathExtension.lowercased() == "cutepower" else {
             throw MotionThemeError.invalidDestination
         }
-
         try withStateLock {
-            let expectedIDs = Self.layerIDs(in: settings)
-            let records = imageRecords.filter { expectedIDs.contains($0.key) }
-            guard records.count == imageRecords.count else {
-                throw MotionThemeError.invalidTheme
-            }
-
-            var totalBytes = 0
-            let images = try orderedRecords(records, for: settings).map { record -> ThemeImage in
-                let data: Data
-                do {
-                    data = try Self.readFile(
-                        at: storedImageURL(fileName: record.fileName),
-                        maximumBytes: Self.maximumStoredImageBytes
-                    )
-                    let stored = try ThemeImageProcessor.decodeStoredPNG(
-                        data,
-                        displayName: record.displayName
-                    )
-                    let (nextTotal, overflow) = totalBytes.addingReportingOverflow(
-                        stored.pngData.count
-                    )
-                    guard !overflow,
-                          nextTotal <= Self.maximumTotalImageBytes else {
-                        throw MotionThemeError.imageTooLarge
-                    }
-                    totalBytes = nextTotal
-                    return ThemeImage(
-                        layerID: record.layerID,
-                        name: stored.displayName,
-                        data: stored.pngData
-                    )
-                } catch MotionThemeError.imageTooLarge {
-                    throw MotionThemeError.imageTooLarge
-                } catch {
-                    throw MotionThemeError.unreadableImage
-                }
-            }
-            let document = ThemeDocument(
-                format: Self.themeFormat,
-                version: settings.usesCustomMotion ? Self.customMotionVersion : Self.legacyVersion,
-                settings: settings,
-                images: images
-            )
-            let data: Data
-            do {
-                data = try Self.encode(document)
-            } catch {
-                throw MotionThemeError.invalidTheme
-            }
-            guard data.count <= Self.maximumThemeBytes else {
-                throw MotionThemeError.imageTooLarge
-            }
-            try writeAtomically(data, to: url)
+            try requireWritable()
+            try checkCurrentFiles()
+            try checkDestination(url)
+            try writeAtomically(themeData(), to: url)
         }
     }
 
@@ -878,20 +995,48 @@ final class MotionThemeStore: ObservableObject {
         guard url.pathExtension.lowercased() == "cutepower" else {
             throw MotionThemeError.invalidDestination
         }
+        try importTheme(data: Self.readFile(at: url, maximumBytes: Self.maximumThemeBytes))
+    }
 
-        let document = try readThemeDocument(from: url)
-        let expectedIDs = Self.layerIDs(in: document.settings)
-        let importedImages = try resolveThemeImages(document.images, expectedIDs: expectedIDs)
+    func importTheme(data: Data, recordPrevious: Bool = true) throws {
+        try withStateLock { try requireWritable() }
+        guard data.count <= Self.maximumThemeBytes else { throw MotionThemeError.imageTooLarge }
+        let document = try readThemeDocument(data: data)
+        let importedImages = try resolveThemeImages(document.images, settings: document.settings)
+        let owners = Self.frameOwners(in: document.settings)
+        // Undo often restores a deletion or copy. Reuse only byte-identical
+        // assets of the same type and owner, still subject to the combined quotas.
+        if !recordPrevious {
+            let reused = try withStateLock { () -> Bool in
+                let currentOwners = Self.frameOwners(in: settings)
+                guard importedImages.allSatisfy({ id, image in
+                    currentOwners[id] == owners[id] && loadedAssets[id]?.pngData == image.data
+                        && imageRecords[id]?.displayName == image.name
+                }) else { return false }
+                let removed = Set(imageRecords.keys).subtracting(importedImages.keys)
+                try commit(settings: document.settings, replacing: removed, additions: [:], previous: previousTheme)
+                return true
+            }
+            if reused { return }
+        }
+        var budget = ThemeImageProcessor.SequenceBudget()
         var normalized: [UUID: ThemeImageProcessor.NormalizedImage] = [:]
         var totalBytes = 0
-        for layerID in expectedIDs where importedImages[layerID] != nil {
+        for layerID in Self.orderedImageIDs(document.settings) {
             guard let image = importedImages[layerID] else { continue }
             let decoded: ThemeImageProcessor.NormalizedImage
             do {
-                decoded = try ThemeImageProcessor.decodePortableImage(
-                    image.data,
-                    displayName: image.name
-                )
+                decoded = try autoreleasepool {
+                    if let owner = owners[layerID] {
+                        return try ThemeImageProcessor.decodeSequencePNG(
+                            image.data, displayName: image.name, layerID: owner,
+                            budget: &budget, requireCanonical: false
+                        )
+                    }
+                    return try ThemeImageProcessor.decodePortableImage(image.data, displayName: image.name)
+                }
+            } catch let error as MotionThemeError where Self.isSequenceValidationError(error) {
+                throw error
             } catch MotionThemeError.imageTooLarge {
                 throw MotionThemeError.imageTooLarge
             } catch {
@@ -908,110 +1053,47 @@ final class MotionThemeStore: ObservableObject {
             normalized[layerID] = decoded
         }
 
-        try prepareDirectories()
-        var newURLs: [URL] = []
-        var committedRecords: [UUID: ImageRecord] = [:]
-        do {
-            for layerID in Self.orderedLayerIDs(document.settings) {
-                guard let image = normalized[layerID] else { continue }
-                let fileName = Self.newFileName(for: layerID)
-                let imageURL = storedImageURL(fileName: fileName)
-                try writeAtomically(image.pngData, to: imageURL)
-                newURLs.append(imageURL)
-                committedRecords[layerID] = ImageRecord(
-                    layerID: layerID,
-                    fileName: fileName,
-                    displayName: image.displayName
-                )
-            }
-        } catch {
-            newURLs.forEach { try? fileManager.removeItem(at: $0) }
-            throw MotionThemeError.writeFailed
+        try withStateLock {
+            let previous = recordPrevious
+                ? PreviousThemeSnapshot(settings: settings, records: imageRecords)
+                : previousTheme
+            try commit(settings: document.settings, replacing: Set(imageRecords.keys),
+                       additions: normalized, previous: previous)
         }
-
-        var discardedRecords: [ImageRecord] = []
-        do {
-            try withStateLock {
-                discardedRecords = Array(imageRecords.values)
-                if let previousTheme {
-                    discardedRecords += previousTheme.records.values
-                }
-                let currentSnapshot = PreviousThemeSnapshot(
-                    settings: settings,
-                    records: imageRecords
-                )
-                _ = try loadSnapshot(
-                    settings: currentSnapshot.settings,
-                    records: Array(currentSnapshot.records.values)
-                )
-                var records = imageRecords
-                var images = loadedImages
-                for layerID in Self.layerIDs(in: settings) {
-                    records.removeValue(forKey: layerID)
-                    images.removeValue(forKey: layerID)
-                }
-                for layerID in Self.layerIDs(in: document.settings) {
-                    if let record = committedRecords[layerID] {
-                        records[layerID] = record
-                        images[layerID] = normalized[layerID]?.image
-                    }
-                }
-                let state = stateDocument(
-                    settings: document.settings,
-                    records: records,
-                    previousTheme: currentSnapshot
-                )
-                try persistState(state)
-                objectWillChange.send()
-                imageRecords = records
-                loadedImages = images
-                settings = document.settings
-                previousTheme = currentSnapshot
-            }
-        } catch {
-            newURLs.forEach { try? fileManager.removeItem(at: $0) }
-            throw error
-        }
-
-        removeStoredImagesIfUnreferenced(discardedRecords)
     }
 
     func restorePreviousTheme() throws {
-        var discardedRecords: [ImageRecord] = []
         try withStateLock {
-            guard let previousTheme else {
-                throw MotionThemeError.noPreviousTheme
+            guard !publishing else { throw MotionThemeError.writeBusy }
+            guard let previousTheme else { throw MotionThemeError.noPreviousTheme }
+            if loadWarning == nil {
+                // If the current copy broke since launch, preserve it on explicit restore too.
+                do { try checkCurrentFiles() } catch {
+                    if loadWarning == nil { throw error }
+                }
             }
-            discardedRecords = Array(imageRecords.values)
+            if loadWarning != nil { try rejectConflictingRecovery() }
+            let source = failedSource ?? directory
             let restored = try loadSnapshot(
-                settings: previousTheme.settings,
-                records: Array(previousTheme.records.values)
+                settings: previousTheme.settings, records: Array(previousTheme.records.values), in: source
             )
-            let state = stateDocument(
-                settings: restored.settings,
-                records: restored.records,
-                previousTheme: nil
-            )
-            try persistState(state)
-            objectWillChange.send()
-            settings = restored.settings
-            imageRecords = restored.records
-            loadedImages = restored.images
-            self.previousTheme = nil
+            if loadWarning != nil {
+                try recover(with: restored)
+            } else {
+                // The other editor may have saved while the rollback PNGs decoded.
+                let writer = try lockDirectory(directory)
+                defer { close(writer) }
+                try checkCurrentFiles()
+                let discarded = Array(imageRecords.values)
+                try persistState(stateDocument(settings: restored.settings, records: restored.records,
+                                               previousTheme: nil))
+                install(restored, previous: nil)
+                removeStoredImagesIfUnreferenced(discarded)
+            }
         }
-        removeStoredImagesIfUnreferenced(discardedRecords)
     }
 
-    private func readThemeDocument(from url: URL) throws -> ThemeDocument {
-        let data: Data
-        do {
-            data = try Self.readFile(at: url, maximumBytes: Self.maximumThemeBytes)
-        } catch MotionThemeError.imageTooLarge {
-            throw MotionThemeError.imageTooLarge
-        } catch {
-            throw MotionThemeError.unreadableTheme
-        }
-
+    private func readThemeDocument(data: Data) throws -> ThemeDocument {
         let document: ThemeDocument
         do {
             let envelope = try JSONDecoder().decode(DocumentEnvelope.self, from: data)
@@ -1027,6 +1109,9 @@ final class MotionThemeStore: ObservableObject {
         } catch {
             throw MotionThemeError.invalidTheme
         }
+        guard document.version >= Self.sequenceVersion || !document.settings.usesFrameSequences else {
+            throw MotionThemeError.invalidTheme
+        }
         do {
             _ = try document.settings.validated()
         } catch {
@@ -1035,69 +1120,273 @@ final class MotionThemeStore: ObservableObject {
         return document
     }
 
-    private func loadPersistedState() {
-        let stateURL = directory.appendingPathComponent("state.json", isDirectory: false)
-        guard fileManager.fileExists(atPath: stateURL.path) else { return }
+    private static var emptyTheme: ThemeSnapshot {
+        ThemeSnapshot(settings: MotionSettings(), records: [:], assets: [:])
+    }
 
-        do {
-            let data = try Self.readFile(at: stateURL, maximumBytes: Self.maximumStateBytes)
-            let document = try JSONDecoder().decode(StateDocument.self, from: data)
-            guard document.format == Self.stateFormat else {
-                throw MotionThemeError.invalidTheme
-            }
-            guard Self.supportedVersions.contains(document.version) else {
-                throw MotionThemeError.unsupportedVersion
-            }
-            if let current = try? loadSnapshot(
-                settings: document.settings,
-                records: document.images
-            ) {
-                settings = current.settings
-                imageRecords = current.records
-                loadedImages = current.images
-            } else {
-                settings = MotionSettings()
-                imageRecords.removeAll()
-                loadedImages.removeAll()
-            }
-
-            if let previous = document.previousTheme,
-               let snapshot = try? loadPreviousThemeSnapshot(
-                   settings: previous.settings,
-                   records: previous.images
-               ) {
-                previousTheme = snapshot
-            } else {
-                previousTheme = nil
-            }
-        } catch {
-            imageRecords.removeAll()
-            loadedImages.removeAll()
-            previousTheme = nil
-            settings = MotionSettings()
+    private func install(
+        _ current: ThemeSnapshot, previous: PreviousThemeSnapshot?, stamps: [UUID: FileStamp]? = nil
+    ) {
+        // Combine delivers willChange synchronously, before @Published changes
+        // settings. Keep the entire outgoing generation readable until observers
+        // return, including when only an image changes. A callback may populate
+        // the old portable cache, so invalidate it *after* that notification.
+        publishing = true
+        defer { publishing = false }
+        if current.settings == settings {
+            objectWillChange.send()
+        } else {
+            settings = current.settings
         }
+        imageRecords = current.records
+        loadedAssets = current.assets
+        imageStamps = stamps ?? current.records.compactMapValues {
+            try? Self.stamp(at: storedImageURL(fileName: $0.fileName))
+        }
+        previousTheme = previous
+        portableCache = nil
+        failedSource = nil
+        if loadWarning != nil { loadWarning = nil }
+    }
+
+    private func warn(source: URL, error: Error) {
+        failedSource = source
+        let action = source == directory ? "加载" : "迁移"
+        let reason = (error as? MotionThemeError) ?? .unreadableTheme
+        loadWarning = "主题\(action)失败，已暂停保存。\(reason.localizedDescription) 文件位置：\(source.path)"
+    }
+
+    // A draft belongs to the exact generation that was open when editing began.
+    // A nil manifest means a first unsaved work, never a wildcard for a new file.
+    private func matchesCurrent(_ candidate: ThemeSnapshot, manifest: Data) -> Bool {
+        persistedData == manifest && candidate.settings == settings &&
+            candidate.assets.count == loadedAssets.count && candidate.assets.allSatisfy { id, asset in
+                loadedAssets[id]?.pngData == asset.pngData
+            }
+    }
+
+    private func warnConflict(in source: URL) {
+        failedSource = source
+        loadWarning = "发现磁盘上的作品已变更，已暂停保存。请先保留或处理原稿，或明确放弃未保存的编辑后再重试加载。"
+    }
+
+    // A failed consistency check can mean another editor saved successfully.
+    // Only damage warrants replacing the directory with a recovery snapshot.
+    private func hasConflictingTheme(in source: URL) -> Bool {
+        guard let data = try? Self.readFile(at: source.appendingPathComponent("state.json"),
+                                            maximumBytes: Self.maximumStateBytes),
+              let document = try? JSONDecoder().decode(StateDocument.self, from: data),
+              document.format == Self.stateFormat, Self.supportedVersions.contains(document.version),
+              document.version >= Self.sequenceVersion || !document.settings.usesFrameSequences,
+              let disk = try? loadSnapshot(settings: document.settings, records: document.images, in: source)
+        else { return false }
+        return !matchesCurrent(disk, manifest: data)
+    }
+
+    private func rejectConflictingRecovery() throws {
+        let source = failedSource ?? directory
+        guard hasConflictingTheme(in: source) else { return }
+        warnConflict(in: source)
+        throw MotionThemeError.unreadableTheme
+    }
+
+    func retryLoad(preservingCurrent: Bool = false) {
+        withStateLock {
+            guard !publishing else { return }
+            var source = directory
+            var previous: PreviousThemeSnapshot?
+            do {
+                try checkDestination(directory)
+                // A caller-provided path blocked by a regular file is a save failure,
+                // not a damaged theme. Existing editors retain their retryable draft.
+                if legacyDirectory == nil, persistedData == nil, failedSource == nil,
+                   let info = try Self.metadata(directory), info.st_mode & S_IFMT == S_IFREG { return }
+                // A directory (or a half-created images folder) is not a migration receipt.
+                // A present but broken new manifest always takes priority over the old one.
+                if try !Self.hasState(in: directory) {
+                    if observedState == directory || persistedData != nil {
+                        throw MotionThemeError.unreadableTheme
+                    }
+                    source = legacyDirectory ?? directory
+                    if try legacyDirectory == nil || !Self.hasState(in: source) {
+                        guard observedState == nil else { throw MotionThemeError.unreadableTheme }
+                        if loadWarning != nil { install(Self.emptyTheme, previous: nil) }
+                        return
+                    }
+                }
+                if !preservingCurrent { observedState = source }
+                let stateURL = source.appendingPathComponent("state.json")
+                let data = try Self.readFile(at: stateURL, maximumBytes: Self.maximumStateBytes)
+                let decoder = JSONDecoder()
+                let envelope = try decoder.decode(DocumentEnvelope.self, from: data)
+                guard envelope.format == Self.stateFormat else { throw MotionThemeError.invalidTheme }
+                guard Self.supportedVersions.contains(envelope.version) else {
+                    throw MotionThemeError.unsupportedVersion
+                }
+                let decoded = try? decoder.decode(StateDocument.self, from: data)
+                let prior = decoded == nil
+                    ? try? decoder.decode(RecoveryDocument.self, from: data).previousTheme
+                    : decoded?.previousTheme
+                if let prior, envelope.version >= Self.sequenceVersion || !prior.settings.usesFrameSequences {
+                    previous = try? loadPreviousThemeSnapshot(settings: prior.settings, records: prior.images)
+                }
+                guard let document = decoded,
+                      document.version >= Self.sequenceVersion || !document.settings.usesFrameSequences else {
+                    throw MotionThemeError.invalidTheme
+                }
+                let current = try loadSnapshot(settings: document.settings, records: document.images, in: source)
+                if preservingCurrent && (source != directory || !matchesCurrent(current, manifest: data)) {
+                    warnConflict(in: source)
+                    return
+                }
+                if source == directory {
+                    persistedData = data
+                    // A missing previous image is retryable after repair. It must not
+                    // prevent editing a healthy current theme.
+                    install(current, previous: previous)
+                } else {
+                    let prior = previous.flatMap {
+                        try? loadSnapshot(settings: $0.settings, records: Array($0.records.values), in: source)
+                    }
+                    try activate(current, previous: prior, migrating: data)
+                }
+            } catch {
+                if !preservingCurrent { previousTheme = previous }
+                warn(source: source, error: error is DecodingError ? MotionThemeError.invalidTheme : error)
+            }
+        }
+    }
+
+    func recoverAsNew() throws {
+        try withStateLock {
+            guard !publishing else { throw MotionThemeError.writeBusy }
+            guard loadWarning != nil else { throw MotionThemeError.invalidTheme }
+            try rejectConflictingRecovery()
+            try recover(with: Self.emptyTheme)
+        }
+    }
+
+    private func recover(with current: ThemeSnapshot) throws {
+        try checkDestination(directory)
+        do {
+            if let source = failedSource, source != directory {
+                // The legacy app can still change its own directory after recovery.
+                // Preserve the whole source, including bad JSON and orphan files.
+                guard try Self.hasState(in: source), try !Self.hasState(in: directory) else {
+                    throw MotionThemeError.unreadableTheme
+                }
+                let backup = backupURL()
+                try fileManager.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fileManager.copyItem(at: source, to: backup)
+            }
+            try activate(current, previous: nil, migrating: nil)
+        } catch let error as MotionThemeError {
+            throw error
+        } catch {
+            throw MotionThemeError.writeFailed
+        }
+    }
+
+    private func backupURL() -> URL {
+        directory.deletingLastPathComponent().appendingPathComponent(
+            "\(directory.lastPathComponent).backup-\(UUID().uuidString)", isDirectory: true
+        )
+    }
+
+    // Stage siblings on the same volume. A single rename publishes the complete
+    // set. On recovery the swap itself preserves the entire damaged directory.
+    private func activate(_ current: ThemeSnapshot, previous: ThemeSnapshot?, migrating: Data?) throws {
+        let stage = backupURL()
+        let images = stage.appendingPathComponent("images", isDirectory: true)
+        let state = stage.appendingPathComponent("state.json")
+        try fileManager.createDirectory(at: stage.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: stage, withIntermediateDirectories: false)
+        var published = false
+        defer { if !published { try? fileManager.removeItem(at: stage) } }
+        try fileManager.createDirectory(at: images, withIntermediateDirectories: false)
+        var copied: [String: Data] = [:]
+        for snapshot in [current, previous].compactMap({ $0 }) {
+            for (id, record) in snapshot.records {
+                guard let bytes = snapshot.assets[id]?.pngData else { throw MotionThemeError.invalidTheme }
+                if let existing = copied[record.fileName] {
+                    guard existing == bytes else { throw MotionThemeError.invalidTheme }
+                    continue
+                }
+                let url = images.appendingPathComponent(record.fileName)
+                try bytes.write(to: url, options: .withoutOverwriting)
+                guard try Self.readFile(at: url, maximumBytes: Self.maximumStoredImageBytes) == bytes else {
+                    throw MotionThemeError.writeFailed
+                }
+                copied[record.fileName] = bytes
+            }
+        }
+        let prior = previous.map { PreviousThemeSnapshot(settings: $0.settings, records: $0.records) }
+        let data = try Self.encode(stateDocument(
+            settings: current.settings, records: current.records, previousTheme: prior
+        ))
+        guard data.count <= Self.maximumStateBytes else { throw MotionThemeError.invalidTheme }
+        try data.write(to: state, options: .withoutOverwriting)
+        guard try Self.readFile(at: state, maximumBytes: Self.maximumStateBytes) == data else {
+            throw MotionThemeError.writeFailed
+        }
+        // Hold both inodes across the swap. When there is no target yet,
+        // RENAME_EXCL arbitrates against a concurrent mkdir or first migration.
+        let incoming = try lockDirectory(stage)
+        defer { close(incoming) }
+        let outgoing = try Self.directoryExists(directory) ? try lockDirectory(directory) : nil
+        defer { if let outgoing { close(outgoing) } }
+        if let migrating, let legacyDirectory {
+            guard try Self.readFile(at: legacyDirectory.appendingPathComponent("state.json"),
+                                    maximumBytes: Self.maximumStateBytes) == migrating else {
+                throw MotionThemeError.unreadableTheme
+            }
+        }
+        try checkDestination(directory)
+        let replacingDamagedState = migrating == nil && failedSource == directory
+        if replacingDamagedState {
+            // Staging may take time. Recheck immediately before the destructive swap.
+            try rejectConflictingRecovery()
+        } else if try Self.hasState(in: directory) {
+            throw MotionThemeError.writeFailed
+        }
+        let flags = outgoing != nil ? RENAME_SWAP : RENAME_EXCL
+        guard renamex_np(stage.path, directory.path, UInt32(flags)) == 0 else {
+            throw MotionThemeError.writeFailed
+        }
+        published = true
+        persistedData = data
+        install(current, previous: prior)
     }
 
     private func loadSnapshot(
         settings: MotionSettings,
-        records documentRecords: [ImageRecord]
+        records documentRecords: [ImageRecord], in root: URL
     ) throws -> ThemeSnapshot {
         let (validatedSettings, records) = try validateThemeManifest(
             settings: settings,
             records: documentRecords
         )
 
-        var images: [UUID: CGImage] = [:]
+        let folder = root.appendingPathComponent("images", isDirectory: true)
+        if !records.isEmpty { _ = try Self.directoryExists(folder) }
+        var images: [UUID: Asset] = [:]
+        let owners = Self.frameOwners(in: validatedSettings)
+        var budget = ThemeImageProcessor.SequenceBudget()
         var totalBytes = 0
         for record in documentRecords {
             let imageData = try Self.readFile(
-                at: storedImageURL(fileName: record.fileName),
+                at: folder.appendingPathComponent(record.fileName),
                 maximumBytes: Self.maximumStoredImageBytes
             )
-            let stored = try ThemeImageProcessor.decodeStoredPNG(
-                imageData,
-                displayName: record.displayName
-            )
+            let stored = try autoreleasepool {
+                if let owner = owners[record.layerID] {
+                    return try ThemeImageProcessor.decodeSequencePNG(
+                        imageData, displayName: record.displayName, layerID: owner,
+                        budget: &budget, requireCanonical: true
+                    )
+                }
+                return try ThemeImageProcessor.decodeStoredPNG(imageData, displayName: record.displayName)
+            }
             let (nextTotal, overflow) = totalBytes.addingReportingOverflow(
                 imageData.count
             )
@@ -1106,12 +1395,13 @@ final class MotionThemeStore: ObservableObject {
                 throw MotionThemeError.imageTooLarge
             }
             totalBytes = nextTotal
-            images[record.layerID] = stored.image
+            images[record.layerID] = stored
         }
+        try Self.validateLoadedSequenceImages(images, settings: validatedSettings)
         return ThemeSnapshot(
             settings: validatedSettings,
             records: records,
-            images: images
+            assets: images
         )
     }
 
@@ -1134,7 +1424,7 @@ final class MotionThemeStore: ObservableObject {
         records documentRecords: [ImageRecord]
     ) throws -> (MotionSettings, [UUID: ImageRecord]) {
         let validatedSettings = try settings.validated()
-        let expectedIDs = Self.layerIDs(in: validatedSettings)
+        let expectedIDs = Self.imageIDs(in: validatedSettings)
         guard documentRecords.count <= expectedIDs.count else {
             throw MotionThemeError.invalidTheme
         }
@@ -1148,6 +1438,9 @@ final class MotionThemeStore: ObservableObject {
                 throw MotionThemeError.invalidTheme
             }
             records[record.layerID] = record
+        }
+        guard Set(Self.frameOwners(in: validatedSettings).keys).isSubset(of: records.keys) else {
+            throw MotionThemeError.invalidTheme
         }
         return (validatedSettings, records)
     }
@@ -1163,6 +1456,7 @@ final class MotionThemeStore: ObservableObject {
                 data,
                 to: directory.appendingPathComponent("state.json", isDirectory: false)
             )
+            persistedData = data
         } catch MotionThemeError.invalidTheme {
             throw MotionThemeError.invalidTheme
         } catch {
@@ -1172,6 +1466,9 @@ final class MotionThemeStore: ObservableObject {
 
     private func prepareDirectories() throws {
         do {
+            try checkDestination(directory)
+            _ = try Self.directoryExists(directory)
+            _ = try Self.directoryExists(storedImagesDirectory)
             try fileManager.createDirectory(
                 at: storedImagesDirectory,
                 withIntermediateDirectories: true
@@ -1214,8 +1511,7 @@ final class MotionThemeStore: ObservableObject {
         }
         return StateDocument(
             format: Self.stateFormat,
-            version: settings.usesCustomMotion || previousTheme?.settings.usesCustomMotion == true
-                ? Self.customMotionVersion : Self.legacyVersion,
+            version: max(Self.version(for: settings), previousTheme.map { Self.version(for: $0.settings) } ?? Self.legacyVersion),
             settings: settings,
             images: orderedRecords(records, for: settings),
             previousTheme: previousDocument
@@ -1244,22 +1540,116 @@ final class MotionThemeStore: ObservableObject {
         return try operation()
     }
 
-    private func ensureImageBudget(
-        records: [UUID: ImageRecord],
-        replacing layerID: UUID,
-        extraBytes: Int
-    ) throws {
-        var total = extraBytes
-        for (existingID, record) in records where existingID != layerID {
-            let values = try storedImageURL(fileName: record.fileName).resourceValues(
-                forKeys: [.fileSizeKey]
-            )
-            let (next, overflow) = total.addingReportingOverflow(values.fileSize ?? 0)
-            guard !overflow,
-                  next <= Self.maximumTotalImageBytes else {
-                throw MotionThemeError.imageTooLarge
+    // Each open has a distinct advisory lock, including within one process.
+    // The directory survives atomic state.json replacements. No sidecar files
+    // or shared temporary-directory locks, and no waiting on the UI thread.
+    private func lockDirectory(_ root: URL, create: Bool = false) throws -> Int32 {
+        try checkDestination(root)
+        if create, try !Self.directoryExists(root) {
+            do {
+                try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+            } catch {
+                // Another first writer may have created it concurrently.
+                guard (try? Self.directoryExists(root)) == true else { throw MotionThemeError.writeFailed }
             }
-            total = next
+        }
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw MotionThemeError.writeFailed }
+        do {
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                throw errno == EWOULDBLOCK ? MotionThemeError.writeBusy : MotionThemeError.writeFailed
+            }
+            // A migration could have swapped this inode out between open and flock.
+            var held = stat()
+            guard fstat(fd, &held) == 0, let live = try Self.metadata(root),
+                  live.st_dev == held.st_dev, live.st_ino == held.st_ino else {
+                throw MotionThemeError.writeBusy
+            }
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    // lstat distinguishes absence from permission errors and dangling links.
+    private static func metadata(_ url: URL) throws -> stat? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return info }
+        if errno == ENOENT { return nil }
+        if errno == ENOTDIR { throw MotionThemeError.writeFailed }
+        throw MotionThemeError.unreadableTheme
+    }
+
+    private static func directoryExists(_ url: URL) throws -> Bool {
+        guard let info = try metadata(url) else { return false }
+        guard info.st_mode & S_IFMT == S_IFDIR else { throw MotionThemeError.writeFailed }
+        return true
+    }
+
+    private static func hasState(in root: URL) throws -> Bool {
+        guard try directoryExists(root) else { return false }
+        return try metadata(root.appendingPathComponent("state.json")) != nil
+    }
+
+    private func checkDestination(_ url: URL) throws {
+        guard let legacyDirectory else { return }
+        let source = legacyDirectory.resolvingSymlinksInPath().path.lowercased() + "/"
+        let destination = url.resolvingSymlinksInPath().path.lowercased() + "/"
+        guard !destination.hasPrefix(source), !source.hasPrefix(destination) else {
+            throw MotionThemeError.invalidDestination
+        }
+    }
+
+    private struct FileStamp: Equatable {
+        let inode: ino_t
+        let size: off_t
+        let seconds: Int
+        let nanos: Int
+    }
+
+    private static func stamp(at url: URL) throws -> FileStamp {
+        guard let info = try metadata(url), info.st_mode & S_IFMT == S_IFREG else {
+            throw MotionThemeError.unreadableTheme
+        }
+        return FileStamp(inode: info.st_ino, size: info.st_size,
+                         seconds: info.st_ctimespec.tv_sec, nanos: info.st_ctimespec.tv_nsec)
+    }
+
+    // Detect changes since load without running ImageIO for every slider tick.
+    private func checkCurrentFiles() throws {
+        try checkDestination(directory)
+        let state = directory.appendingPathComponent("state.json")
+        if let info = try Self.metadata(directory), info.st_mode & S_IFMT != S_IFDIR {
+            throw MotionThemeError.writeFailed
+        }
+        if let info = try Self.metadata(state), info.st_mode & S_IFMT == S_IFDIR {
+            throw MotionThemeError.writeFailed
+        }
+        do {
+            if let persistedData {
+                guard try Self.readFile(at: state, maximumBytes: Self.maximumStateBytes) == persistedData else {
+                    throw MotionThemeError.unreadableTheme
+                }
+            } else if try Self.hasState(in: directory) {
+                throw MotionThemeError.unreadableTheme
+            }
+            if !imageRecords.isEmpty { _ = try Self.directoryExists(storedImagesDirectory) }
+            for (id, record) in imageRecords {
+                let url = storedImageURL(fileName: record.fileName)
+                let stamp = try Self.stamp(at: url)
+                guard imageStamps[id] != stamp else { continue }
+                let data = try Self.readFile(at: url, maximumBytes: Self.maximumStoredImageBytes)
+                guard data == loadedAssets[id]?.pngData else { throw MotionThemeError.unsupportedImage }
+                imageStamps[id] = stamp
+            }
+        } catch {
+            if hasConflictingTheme(in: directory) {
+                warnConflict(in: directory)
+            } else {
+                warn(source: directory, error: error)
+            }
+            throw error
         }
     }
 
@@ -1267,7 +1657,7 @@ final class MotionThemeStore: ObservableObject {
         _ records: [UUID: ImageRecord],
         for settings: MotionSettings
     ) -> [ImageRecord] {
-        Self.orderedLayerIDs(settings).compactMap { records[$0] }
+        Self.orderedImageIDs(settings).compactMap { records[$0] }
     }
 
     private static func orderedLayerIDs(_ settings: MotionSettings) -> [UUID] {
@@ -1280,10 +1670,64 @@ final class MotionThemeStore: ObservableObject {
         Set(orderedLayerIDs(settings))
     }
 
+    private static func isSequenceValidationError(_ error: MotionThemeError) -> Bool {
+        switch error {
+        case .unsupportedSequenceImage, .sequenceSizeMismatch, .sequencePixelBudgetExceeded:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func version(for settings: MotionSettings) -> Int {
+        if settings.usesFrameSequences { return sequenceVersion }
+        return settings.usesCustomMotion ? customMotionVersion : legacyVersion
+    }
+
+    private static func orderedImageIDs(_ settings: MotionSettings) -> [UUID] {
+        MotionPart.allCases.flatMap { part in
+            settings.layers(for: part).flatMap { layer in
+                layer.frames.isEmpty ? [layer.id] : layer.frames.map(\.id)
+            }
+        }
+    }
+
+    private static func imageIDs(in settings: MotionSettings) -> Set<UUID> {
+        Set(orderedImageIDs(settings))
+    }
+
+    private static func frameOwners(in settings: MotionSettings) -> [UUID: UUID] {
+        var owners: [UUID: UUID] = [:]
+        for part in MotionPart.allCases {
+            for layer in settings.layers(for: part) {
+                for frame in layer.frames { owners[frame.id] = layer.id }
+            }
+        }
+        return owners
+    }
+
+    private static func thumbnailID(for id: UUID, in settings: MotionSettings) -> UUID {
+        for part in MotionPart.allCases {
+            if let layer = settings.layers(for: part).first(where: { $0.id == id }) {
+                return layer.frames.first?.id ?? id
+            }
+        }
+        return id
+    }
+
+    private static func validateLoadedSequenceImages(_ images: [UUID: Asset], settings: MotionSettings) throws {
+        var budget = ThemeImageProcessor.SequenceBudget()
+        for (frameID, owner) in frameOwners(in: settings) {
+            guard let image = images[frameID]?.image else { throw MotionThemeError.invalidTheme }
+            try budget.accept(width: image.width, height: image.height, orientation: 1, layerID: owner)
+        }
+    }
+
     private func resolveThemeImages(
         _ images: [ThemeImage],
-        expectedIDs: Set<UUID>
+        settings: MotionSettings
     ) throws -> [UUID: ThemeImage] {
+        let expectedIDs = Self.imageIDs(in: settings)
         guard images.count <= expectedIDs.count else {
             throw MotionThemeError.invalidTheme
         }
@@ -1296,6 +1740,9 @@ final class MotionThemeStore: ObservableObject {
                 throw MotionThemeError.invalidTheme
             }
             resolved[image.layerID] = image
+        }
+        guard Set(Self.frameOwners(in: settings).keys).isSubset(of: resolved.keys) else {
+            throw MotionThemeError.invalidTheme
         }
         return resolved
     }
@@ -1339,7 +1786,7 @@ final class MotionThemeStore: ObservableObject {
             }
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
-            let data = handle.readData(ofLength: maximumBytes + 1)
+            let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
             guard data.count <= maximumBytes else {
                 throw MotionThemeError.imageTooLarge
             }
@@ -1353,11 +1800,11 @@ final class MotionThemeStore: ObservableObject {
 
     private static func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(value)
     }
 
-    private static var defaultDirectory: URL {
+    private static var legacyDefaultDirectory: URL {
         let manager = FileManager.default
         if let applicationSupport = manager.urls(
             for: .applicationSupportDirectory,
@@ -1391,6 +1838,87 @@ private enum ThemeImageProcessor {
     private static let maximumPixelCount: Int64 = 24_000_000
     private static let normalizedMaximumDimension = 1_024
     private static let maximumNormalizedBytes = 8 * 1024 * 1024
+
+    // Cumulative limit across all sequence assets in one theme (or one new
+    // sequence during replacement), checked on pre-thumbnail source pixels.
+    // At most 32 1024² frames, even for highly compressible PNGs.
+    struct SequenceBudget {
+        private static let maximumPixels: Int64 = 32 * 1024 * 1024
+        private var usedPixels: Int64 = 0
+        private var dimensions: [UUID: (width: Int, height: Int)] = [:]
+
+        mutating func accept(width: Int, height: Int, orientation: Int, layerID: UUID) throws {
+            let oriented = (width: orientation >= 5 ? height : width,
+                            height: orientation >= 5 ? width : height)
+            if let expected = dimensions[layerID],
+               expected.width != oriented.width || expected.height != oriented.height {
+                throw MotionThemeError.sequenceSizeMismatch
+            }
+            let (pixels, overflow) = Int64(width).multipliedReportingOverflow(by: Int64(height))
+            guard !overflow, pixels > 0, pixels <= Self.maximumPixels - usedPixels else {
+                throw MotionThemeError.sequencePixelBudgetExceeded
+            }
+            usedPixels += pixels
+            dimensions[layerID] = oriented
+        }
+    }
+
+    static func decodeSequencePNG(
+        _ data: Data,
+        displayName: String,
+        layerID: UUID,
+        budget: inout SequenceBudget,
+        requireCanonical: Bool,
+        alwaysNormalize: Bool = false
+    ) throws -> NormalizedImage {
+        guard isPNG(data) else { throw MotionThemeError.unsupportedSequenceImage }
+        var nextBudget = budget
+        do {
+            let inspected = try inspect(data) { width, height, orientation in
+                if requireCanonical,
+                   orientation != 1 || width > normalizedMaximumDimension || height > normalizedMaximumDimension {
+                    throw MotionThemeError.unsupportedSequenceImage
+                }
+                try nextBudget.accept(width: width, height: height, orientation: orientation, layerID: layerID)
+            }
+            let result = NormalizedImage(
+                image: inspected.image,
+                pngData: !alwaysNormalize && isCanonicalPNG(inspected) ? data : try encodePNG(inspected.image),
+                displayName: sanitizedDisplayName(displayName)
+            )
+            budget = nextBudget
+            return result
+        } catch MotionThemeError.unsupportedImage {
+            throw MotionThemeError.unsupportedSequenceImage
+        }
+    }
+
+    // ImageIO normally rejects multi-image files by image count. Explicitly
+    // reject APNG animation chunks (including one-frame APNG) and trailing
+    // concatenated images, independent of the host's ImageIO APNG support.
+    private static func isSinglePNG(_ data: Data) -> Bool {
+        guard isPNG(data) else { return false }
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
+            var offset = 8
+            while bytes.count - offset >= 12 {
+                let length = Int(bytes[offset]) << 24 | Int(bytes[offset + 1]) << 16
+                    | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
+                guard length <= bytes.count - offset - 12 else { return false }
+                let type = UInt32(bytes[offset + 4]) << 24 | UInt32(bytes[offset + 5]) << 16
+                    | UInt32(bytes[offset + 6]) << 8 | UInt32(bytes[offset + 7])
+                if offset == 8, type != 0x49484452 { return false } // IHDR
+                switch type {
+                case 0x6163544C, 0x6663544C, 0x66644154: // acTL, fcTL, fdAT
+                    return false
+                case 0x49454E44: // IEND
+                    return length == 0 && offset + 12 == bytes.count
+                default:
+                    offset += 12 + length
+                }
+            }
+            return false
+        }
+    }
 
     static func normalizeSource(_ data: Data, displayName: String) throws -> NormalizedImage {
         let inspected = try inspect(data)
@@ -1429,11 +1957,14 @@ private enum ThemeImageProcessor {
             && inspected.height <= normalizedMaximumDimension
     }
 
-    private static func inspect(_ data: Data) throws -> InspectedImage {
+    private static func inspect(
+        _ data: Data,
+        validateBeforeDecode: ((Int, Int, Int) throws -> Void)? = nil
+    ) throws -> InspectedImage {
         let png = isPNG(data)
         let jpeg = isJPEG(data)
         guard !data.isEmpty,
-              png || jpeg,
+              (png && isSinglePNG(data)) || jpeg,
               let source = CGImageSourceCreateWithData(
                 data as CFData,
                 [kCGImageSourceShouldCache: false] as CFDictionary
@@ -1470,6 +2001,7 @@ private enum ThemeImageProcessor {
             throw MotionThemeError.unsupportedImage
         }
 
+        try validateBeforeDecode?(width, height, orientation)
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1477,6 +2009,9 @@ private enum ThemeImageProcessor {
             kCGImageSourceShouldCacheImmediately: false,
         ] as CFDictionary
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
+            throw MotionThemeError.unsupportedImage
+        }
+        if CGImageSourceGetStatusAtIndex(source, 0) != .statusComplete {
             throw MotionThemeError.unsupportedImage
         }
         return InspectedImage(

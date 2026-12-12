@@ -5,27 +5,42 @@ protocol MenuBarActions: AnyObject {
     func togglePianoMelody()
     func openTryWindow()
     func openMotionStudio()
+    func openLibrary()
+    func refreshFeedbackState()
+    func setTemporaryPause(_ paused: Bool)
+    func toggleExclusion(for target: FeedbackTarget)
+    func removeExclusion(bundleID: String)
     func requestAccessibilityPermission()
     func recheckAccessibilityPermission()
 }
 
-struct MenuBarState {
+struct MenuBarState: Equatable {
     let enabled: Bool
     let pianoMelodyEnabled: Bool
     let accessibilityGranted: Bool
+    let pauseUntil: Date?
+    let target: FeedbackTarget?
+    let targetName: String?
+    let excludedBundleIDs: Set<String>
 }
 
-final class MenuBarController: NSObject {
+final class MenuBarController: NSObject, NSMenuDelegate {
     private weak var actions: MenuBarActions?
-    private let statusItem: NSStatusItem
-    private let menu = NSMenu()
+    private let statusItem: NSStatusItem?
+    private let menu: NSMenu
     private var toggleItem: NSMenuItem!
     private var pianoMelodyItem: NSMenuItem!
-    private var accessibilityItem: NSMenuItem!
+    private var permissionItems: [NSMenuItem] = []
+    private var pauseItem: NSMenuItem!
+    private var excludeItem: NSMenuItem!
+    private var manageItem: NSMenuItem!
+    private var renderedIDs: Set<String>?
 
-    init(actions: MenuBarActions) {
+    init(actions: MenuBarActions, menu: NSMenu = NSMenu(),
+         statusItem: NSStatusItem? = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)) {
         self.actions = actions
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.menu = menu
+        self.statusItem = statusItem
         super.init()
         buildMenu()
     }
@@ -115,20 +130,28 @@ final class MenuBarController: NSObject {
         menu.addItem(title)
         menu.addItem(.separator())
 
-        toggleItem = addItem("暂停 cute power", action: #selector(handleToggleEnabled))
-        pianoMelodyItem = addItem(
-            "开启逐键钢琴 · 小星星",
-            action: #selector(handleTogglePianoMelody)
-        )
+        menu.delegate = self
+        menu.autoenablesItems = false
         addItem("打开试打窗口", action: #selector(handleOpenTryWindow))
         addItem("动效工作台", action: #selector(handleOpenMotionStudio))
+        addItem("我的主题", action: #selector(handleOpenLibrary))
         menu.addItem(.separator())
 
-        accessibilityItem = addItem(
-            "请求辅助功能权限…",
-            action: #selector(handleRequestAccessibility)
-        )
-        addItem("重新检测辅助功能", action: #selector(handleRecheckAccessibility))
+        toggleItem = addItem("启用 cute power（总开关）", action: #selector(handleToggleEnabled))
+        pianoMelodyItem = addItem("逐键钢琴 · 小星星", action: #selector(handleTogglePianoMelody))
+        menu.addItem(.separator())
+
+        pauseItem = addItem("", action: #selector(handlePause(_:)))
+        excludeItem = addItem("", action: #selector(handleExclude(_:)))
+        manageItem = NSMenuItem(title: "已屏蔽的应用", action: nil, keyEquivalent: "")
+        menu.addItem(manageItem)
+        let divider = NSMenuItem.separator()
+        menu.addItem(divider)
+        permissionItems = [
+            divider,
+            addItem("授权全局反馈（辅助功能）…", action: #selector(handleRequestAccessibility)),
+            addItem("重新检测辅助功能", action: #selector(handleRecheckAccessibility)),
+        ]
         menu.addItem(.separator())
 
         let quit = NSMenuItem(
@@ -138,7 +161,7 @@ final class MenuBarController: NSObject {
         )
         quit.target = NSApp
         menu.addItem(quit)
-        statusItem.menu = menu
+        statusItem?.menu = menu
     }
 
     @discardableResult
@@ -149,18 +172,58 @@ final class MenuBarController: NSObject {
         return item
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        actions?.refreshFeedbackState()
+    }
+
     func render(_ state: MenuBarState) {
-        toggleItem.title = state.enabled ? "暂停 cute power" : "开启 cute power"
         toggleItem.state = state.enabled ? .on : .off
-        pianoMelodyItem.title = state.pianoMelodyEnabled
-            ? "关闭逐键钢琴 · 小星星"
-            : "开启逐键钢琴 · 小星星"
         pianoMelodyItem.state = state.pianoMelodyEnabled ? .on : .off
-        accessibilityItem.state = state.accessibilityGranted ? .on : .off
+        permissionItems.forEach { $0.isHidden = state.accessibilityGranted }
+
+        if let deadline = state.pauseUntil {
+            let time = DateFormatter.localizedString(from: deadline, dateStyle: .none, timeStyle: .short)
+            pauseItem.title = "结束全局暂停（原定 " + time + " 恢复）"
+        } else {
+            pauseItem.title = "暂停全局反馈 30 分钟"
+        }
+        pauseItem.representedObject = state.pauseUntil == nil
+        pauseItem.isEnabled = state.enabled || state.pauseUntil != nil
+        excludeItem.representedObject = state.target
+        excludeItem.isEnabled = state.target != nil
+        if let target = state.target {
+            excludeItem.title = "屏蔽当前应用 · " + (state.targetName ?? target.bundleID)
+            excludeItem.toolTip = target.bundleID
+            excludeItem.state = state.excludedBundleIDs.contains(target.bundleID) ? .on : .off
+        } else {
+            excludeItem.title = "屏蔽当前应用（请先切换到其他应用）"
+            excludeItem.toolTip = nil
+            excludeItem.state = .off
+        }
+        if renderedIDs != state.excludedBundleIDs {
+            renderedIDs = state.excludedBundleIDs
+            let submenu = NSMenu()
+            for id in state.excludedBundleIDs.sorted() {
+                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+                let name = url.map { FileManager.default.displayName(atPath: $0.path) }
+                let item = NSMenuItem(
+                    title: "解除屏蔽 · " + (name.map { "\($0)（\(id)）" } ?? id),
+                    action: #selector(handleRemoveExclusion(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = id
+                submenu.addItem(item)
+            }
+            manageItem.title = "已屏蔽的应用（\(submenu.numberOfItems)）"
+            manageItem.isEnabled = submenu.numberOfItems > 0
+            manageItem.submenu = submenu
+        }
         refreshIcon(state)
     }
 
     private func refreshIcon(_ state: MenuBarState) {
+        guard let statusItem else { return }
         statusItem.button?.image = NSImage(
             systemSymbolName: state.enabled ? "pawprint.fill" : "pawprint",
             accessibilityDescription: state.pianoMelodyEnabled
@@ -178,6 +241,12 @@ final class MenuBarController: NSObject {
             )
         } else {
             lines.append("逐键钢琴已关闭")
+        }
+        if state.pauseUntil != nil {
+            lines.append("全局反馈已临时暂停")
+        }
+        if let target = state.target, state.excludedBundleIDs.contains(target.bundleID) {
+            lines.append("当前应用已屏蔽")
         }
         if !state.accessibilityGranted {
             lines.append("全局反馈未授权，可在菜单中主动请求辅助功能")
@@ -199,6 +268,25 @@ final class MenuBarController: NSObject {
 
     @objc private func handleOpenMotionStudio() {
         actions?.openMotionStudio()
+    }
+
+    @objc private func handleOpenLibrary() {
+        actions?.openLibrary()
+    }
+
+    @objc private func handlePause(_ sender: NSMenuItem) {
+        guard let pause = sender.representedObject as? Bool else { return }
+        actions?.setTemporaryPause(pause)
+    }
+
+    @objc private func handleExclude(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? FeedbackTarget else { return }
+        actions?.toggleExclusion(for: target)
+    }
+
+    @objc private func handleRemoveExclusion(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        actions?.removeExclusion(bundleID: id)
     }
 
     @objc private func handleRequestAccessibility() {

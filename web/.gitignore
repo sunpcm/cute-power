@@ -1,0 +1,30 @@
+# Local configuration and secrets
+.env*
+!.env.example
+*.pem
+*.key
+
+# Dependencies and generated output
+node_modules/
+.next/
+next-env.d.ts
+out/
+dist/
+build/
+.turbo/
+.cache/
+*.tsbuildinfo
+
+# Logs and test runs
+*.log
+*.log.*
+logs/
+coverage/
+.vitest/
+playwright-report/
+playwright/.cache/
+playwright/.auth/
+test-results/
+blob-report/
+.playwright/
+.DS_Store

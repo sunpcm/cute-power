@@ -1,5 +1,6 @@
 import CoreGraphics
 import Combine
+import Darwin
 import Foundation
 import ImageIO
 
@@ -19,11 +20,22 @@ enum MotionThemeTests {
     }
 
     static func main() throws {
+        let args = CommandLine.arguments
+        if args.count == 4, args[1] == "--store-writer", let size = Double(args[3]) {
+            let writer = ConcurrentWriter(URL(fileURLWithPath: args[2]), size: size)
+            FileHandle.standardOutput.write(Data([1]))
+            guard FileHandle.standardInput.readData(ofLength: 1) == Data([1]) else { exit(2) }
+            writer.save()
+            exit(writer.saved ? 0 : (writer.rejected ? 1 : 2))
+        }
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("cute-power-theme-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
+        try testSynchronousThemeReads(in: root)
+        try testConcurrentWriters(in: root)
+        try testDirectoryContention(in: root)
         try testLayerSettingsAndCompatibility(in: root)
         try testLayerExtensionCompatibilityAndValidation(in: root)
         try testCurveThemeCompatibilityAndAtomicRejection(in: root)
@@ -35,7 +47,880 @@ enum MotionThemeTests {
         try testVersionOneMigration(in: root)
         try testImportValidationAndRollback(in: root)
         try testCorruptLocalStateFallsBack(in: root)
+        try testPNGImageSequences(in: root)
+        try testPortableHistoryAndDuplication(in: root)
+        try testIsolatedMigration(in: root)
+        try testDamageRecovery(in: root)
+        try testStaleDraftIsolation(in: root)
         print("motion-theme-tests: PASS")
+    }
+
+    private static func testSynchronousThemeReads(in root: URL) throws {
+        let folder = root.appendingPathComponent("will-change")
+        let a = root.appendingPathComponent("will-change-a.png")
+        let b = root.appendingPathComponent("will-change-b.png")
+        try writeImage(width: 15, height: 13, alpha: true, to: a, type: "public.png")
+        try writeImage(width: 15, height: 13, alpha: true, to: b, type: "public.png", color: (0, 80, 60))
+        let source = MotionThemeStore(directory: root.appendingPathComponent("will-change-source"))
+        let paw = source.settings.layers(for: .paw)[0].id
+        try source.replaceSequence(for: paw, with: [a, b, a])
+        let sequence = try source.themeData()
+        let store = MotionThemeStore(directory: folder)
+        try store.replaceImage(for: paw, with: a)
+        var reads: [Data?] = []
+        let observation = store.objectWillChange.sink { reads.append(try? store.themeData()) }
+        defer { observation.cancel() }
+
+        func check(_ label: String, _ operation: () throws -> Void) throws {
+            // Read the baseline independently: leave the editor's cache cold when possible.
+            let before = try? MotionThemeStore(directory: folder).themeData()
+            reads.removeAll()
+            try operation()
+            let after = try MotionThemeStore(directory: folder).themeData()
+            require(!reads.isEmpty, "\(label): change observable even with identical settings")
+            require(reads.allSatisfy { $0 == nil || $0 == before || $0 == after },
+                    "\(label): synchronous reads never expose mixed generations")
+            let exported = try store.themeData()
+            require(exported == after, "\(label): callback cannot poison the portable cache")
+        }
+
+        try check("three-frame import") { try store.importTheme(data: sequence) }
+        try check("parameter update") {
+            var edit = store.settings
+            edit.pawSize = 43
+            try store.update(edit)
+        }
+        try check("previous theme") { try store.restorePreviousTheme() }
+        try check("image-only replacement") { try store.replaceImage(for: paw, with: b) }
+        try check("image-only restore") { try store.restoreImage(for: paw) }
+        try check("history restore") { try store.importTheme(data: sequence, recordPrevious: false) }
+        try check("switch to original") { try store.importTheme(data: MotionThemeStore.originalThemeData()) }
+        try check("previous three-frame theme") { try store.restorePreviousTheme() }
+
+        try store.importTheme(data: MotionThemeStore.originalThemeData())
+        try store.replaceImage(for: paw, with: b)
+        let name = try currentThemeImageFileNames(in: folder)[0]
+        try Data("broken".utf8).write(to: folder.appendingPathComponent("images").appendingPathComponent(name))
+        store.retryLoad()
+        require(store.loadWarning != nil, "reentrant recovery fixture is damaged")
+        try check("recovery swap") { try store.restorePreviousTheme() }
+        let recovered = try store.themeData()
+        require(recovered == sequence, "recovered sequence retains all three frame payloads")
+        try Data("broken".utf8).write(to: folder.appendingPathComponent("state.json"))
+        store.retryLoad()
+        try check("rebuild") { try store.recoverAsNew() }
+        print("motion-theme-tests: synchronous objectWillChange snapshots PASS")
+    }
+
+    // One result per queue, inspected only after both writers finish.
+    private final class ConcurrentWriter {
+        let store: MotionThemeStore
+        let size: Double
+        var saved = false
+        var rejected = false
+
+        init(_ directory: URL, size: Double) {
+            store = MotionThemeStore(directory: directory)
+            self.size = size
+        }
+
+        func save() {
+            var edit = store.settings
+            edit.pawSize = size
+            do {
+                try store.update(edit)
+                saved = true
+            } catch MotionThemeError.unreadableTheme {
+                rejected = true
+            } catch MotionThemeError.writeBusy {
+                rejected = true
+            } catch {}
+        }
+    }
+
+    private static func testConcurrentWriters(in root: URL) throws {
+        let queues = [DispatchQueue(label: "store.writer.a"), DispatchQueue(label: "store.writer.b")]
+        for round in 0..<36 {
+            let directory = root.appendingPathComponent("writers-\(round)")
+            if round % 2 != 0 {
+                try MotionThemeStore(directory: directory).update(MotionSettings(pawSize: 27))
+            }
+            let writers = [33.0, 45.0].map { ConcurrentWriter(directory, size: $0) }
+            let ready = DispatchSemaphore(value: 0)
+            let start = DispatchSemaphore(value: 0)
+            let finished = DispatchGroup()
+            for (queue, writer) in zip(queues, writers) {
+                queue.async(group: finished) {
+                    ready.signal()
+                    start.wait()
+                    writer.save()
+                }
+            }
+            for _ in writers { ready.wait() }
+            for _ in writers { start.signal() }
+            require(finished.wait(timeout: .now() + 5) == .success, "writers finish without deadlock")
+            let winners = writers.filter(\.saved)
+            require(winners.count == 1 && writers.filter(\.rejected).count == 1,
+                    "exactly one save succeeds from the same baseline in round \(round)")
+            let disk = MotionThemeStore(directory: directory)
+            require(disk.settings.pawSize == winners[0].size && disk.loadWarning == nil,
+                    "acknowledged save is the durable winner")
+        }
+
+        // A process-local mutex alone cannot protect two running app copies.
+        for seeded in [false, true] {
+            let directory = root.appendingPathComponent("processes-\(seeded)")
+            if seeded { try MotionThemeStore(directory: directory).update(MotionSettings(pawSize: 27)) }
+            var children: [(Process, Pipe, Pipe)] = []
+            for size in [33, 45] {
+                let child = Process()
+                child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+                child.arguments = ["--store-writer", directory.path, String(size)]
+                let start = Pipe(), ready = Pipe()
+                child.standardInput = start
+                child.standardOutput = ready
+                try child.run()
+                children.append((child, start, ready))
+            }
+            for (_, _, ready) in children {
+                require(ready.fileHandleForReading.readData(ofLength: 1) == Data([1]), "child read baseline")
+            }
+            for (_, start, _) in children { start.fileHandleForWriting.write(Data([1])) }
+            for (child, _, _) in children { child.waitUntilExit() }
+            let results = children.map { $0.0.terminationStatus }
+            require(results.sorted() == [0, 1], "one process wins, one is rejected")
+            let disk = MotionThemeStore(directory: directory)
+            require(disk.settings.pawSize == (results[0] == 0 ? 33 : 45), "winning process owns manifest")
+        }
+        print("motion-theme-tests: 36 queue races and two process races PASS")
+    }
+
+    private static func testDirectoryContention(in root: URL) throws {
+        let manager = FileManager.default
+        func whileBusy(_ directory: URL, _ test: () throws -> Void) throws {
+            let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            require(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, "hold a competing directory lock")
+            defer { close(fd) }
+            try test()
+        }
+        let work = root.appendingPathComponent("contention")
+        let target = work.appendingPathComponent("target")
+        let legacy = work.appendingPathComponent("legacy")
+        let preview = work.appendingPathComponent("preview")
+        let source = MotionThemeStore(directory: legacy)
+        try source.update(MotionSettings(pawSize: 29))
+        try source.importTheme(data: MotionThemeStore.originalThemeData())
+        let oldState = try Data(contentsOf: legacy.appendingPathComponent("state.json"))
+        let state = target.appendingPathComponent("state.json")
+        try manager.createDirectory(at: target, withIntermediateDirectories: false)
+        try whileBusy(target) {
+            let waiting = MotionThemeStore(directory: target, legacyDirectory: legacy)
+            require(waiting.loadWarning != nil && !manager.fileExists(atPath: state.path),
+                    "migration cannot replace a locked destination")
+            try MotionThemeStore(directory: preview).update(MotionSettings(pawSize: 41))
+            try manager.removeItem(at: preview)
+        }
+        let children = try manager.contentsOfDirectory(atPath: work.path)
+        require(Set(children) == ["target", "legacy"], "no lock files or partial stages left behind")
+        let migrated = MotionThemeStore(directory: target, legacyDirectory: legacy)
+        require(migrated.canRestorePreviousTheme && migrated.loadWarning == nil, "migration retries after unlock")
+        let before = try Data(contentsOf: state)
+        try whileBusy(target) {
+            expect(.writeBusy, "parameter save fails fast") { try migrated.update(MotionSettings(pawSize: 42)) }
+            expect(.writeBusy, "one-shot restore fails fast") { try migrated.restorePreviousTheme() }
+        }
+        let after = try Data(contentsOf: state)
+        require(before == after && migrated.canRestorePreviousTheme && migrated.loadWarning == nil,
+                "contention does not consume the snapshot or mark files damaged")
+        try migrated.restorePreviousTheme()
+        require(migrated.settings.pawSize == 29, "normal restore retries after unlock")
+        let broken = Data("{bad".utf8)
+        try broken.write(to: state)
+        let damaged = MotionThemeStore(directory: target, legacyDirectory: legacy)
+        try whileBusy(target) {
+            expect(.writeBusy, "recovery cannot bypass a competing writer") { try damaged.recoverAsNew() }
+        }
+        let retained = try Data(contentsOf: state)
+        require(retained == broken && damaged.loadWarning != nil, "failed swap leaves damaged data in place")
+        try damaged.recoverAsNew()
+        let oldAfter = try Data(contentsOf: legacy.appendingPathComponent("state.json"))
+        let oldNames = try manager.contentsOfDirectory(atPath: legacy.path)
+        let newNames = try manager.contentsOfDirectory(atPath: target.path)
+        require(oldAfter == oldState && Set(oldNames) == ["images", "state.json"] &&
+                Set(newNames) == Set(oldNames), "no sidecar lock files in source or recovered theme")
+        print("motion-theme-tests: directory contention, migration, restore and independent preview PASS")
+    }
+
+    private static func testPortableHistoryAndDuplication(in root: URL) throws {
+        let directory = root.appendingPathComponent("history")
+        let store = MotionThemeStore(directory: directory)
+        let original = try MotionThemeStore.originalThemeData()
+        let fresh = try store.themeData()
+        require(fresh == original, "original portable theme exactly matches a clean store")
+        let a = root.appendingPathComponent("history-a.png")
+        let b = root.appendingPathComponent("history-b.png")
+        try writeImage(width: 16, height: 19, alpha: true, to: a, type: "public.png")
+        try writeImage(width: 16, height: 19, alpha: true, to: b, type: "public.png", color: (0, 90, 60))
+        let paw = store.settings.layers(for: .paw)[0].id
+        let head = store.settings.layers(for: .head)[0].id
+        let last = try store.duplicateLayer(id: paw)
+        try store.replaceSequence(for: paw, with: [a, b])
+        try store.replaceImage(for: head, with: a)
+        var edited = store.settings
+        var layers = edited.layers(for: .paw)
+        layers[0].frames[1].holdMilliseconds = 456
+        layers[0].positionEasing = .easeOut
+        layers[0].appearanceProbability = 0.25
+        edited.setLayers(layers, for: .paw)
+        try store.update(edited)
+        let before = try store.themeData()
+        let newPaw = try store.duplicateLayer(id: paw)
+        let newHead = try store.duplicateLayer(id: head)
+        let copied = store.settings.layers(for: .paw)
+        require(copied.map(\.id) == [paw, newPaw, last], "duplicate immediately follows original")
+        var expected = layers[0]
+        expected.id = newPaw
+        for index in expected.frames.indices { expected.frames[index].id = copied[1].frames[index].id }
+        require(copied[1] == expected, "sequence duplicate preserves timing and all motion fields")
+        _ = try store.settings.validated()
+        let names = try currentThemeImageFileNames(in: directory)
+        require(Set(names).count == 6, "static and sequence copies own distinct files")
+        let full = try store.themeData()
+        try store.restoreImage(for: paw)
+        try store.restoreImage(for: head)
+        let reopened = MotionThemeStore(directory: directory)
+        require(reopened.imageName(for: newHead) == a.lastPathComponent, "static copy survives original deletion")
+        require(reopened.imageName(for: copied[1].frames[1].id) == b.lastPathComponent,
+                "sequence copy survives original deletion")
+        try reopened.importTheme(data: original)
+        try reopened.importTheme(data: before, recordPrevious: false)
+        require(reopened.settings == edited, "portable history restores original IDs")
+        let restored = try reopened.themeData()
+        require(restored == before, "history round-trip retains exact asset bytes")
+        try reopened.importTheme(data: full, recordPrevious: false)
+        let manifest = directory.appendingPathComponent("state.json")
+        let images = directory.appendingPathComponent("images")
+        let filesBefore = try storedImageContents(in: images)
+        let stateBefore = try Data(contentsOf: manifest)
+        expect(.invalidTheme, "invalid history payload") {
+            try reopened.importTheme(data: Data("{}".utf8), recordPrevious: false)
+        }
+        expect(.imageTooLarge, "bounded portable data") {
+            try reopened.importTheme(data: Data(count: 32 * 1024 * 1024 + 1))
+        }
+        expect(.invalidSettings, "unknown duplicate layer") { _ = try reopened.duplicateLayer(id: UUID()) }
+        let saved = directory.appendingPathComponent("saved")
+        try FileManager.default.moveItem(at: manifest, to: saved)
+        try FileManager.default.createDirectory(at: manifest, withIntermediateDirectories: false)
+        expect(.writeFailed, "duplicate commit failure") { _ = try reopened.duplicateLayer(id: paw) }
+        expect(.writeFailed, "history commit failure") {
+            try reopened.importTheme(data: before, recordPrevious: false)
+        }
+        try FileManager.default.removeItem(at: manifest)
+        try FileManager.default.moveItem(at: saved, to: manifest)
+        let filesAfter = try storedImageContents(in: images)
+        let stateAfter = try Data(contentsOf: manifest)
+        let fullAfter = try reopened.themeData()
+        require(filesBefore == filesAfter && stateBefore == stateAfter && full == fullAfter,
+                "failed transactions leave disk and memory unchanged")
+        let undo = MotionThemeStore(directory: directory)
+        try undo.restorePreviousTheme()
+        require(undo.settings.layers(for: .paw)[0].frames.isEmpty && undo.image(for: newHead) != nil &&
+                undo.image(for: head) == nil, "history restores retain original one-shot rollback")
+        while undo.settings.layers(for: .paw).count < MotionSettings.maximumLayers {
+            _ = try undo.duplicateLayer(id: paw)
+        }
+        expect(.invalidSettings, "ninth layer") { _ = try undo.duplicateLayer(id: paw) }
+        let limit = MotionThemeStore(directory: root.appendingPathComponent("duplicate-budget"))
+        let square = root.appendingPathComponent("duplicate-budget.png")
+        try writeImage(width: 1024, height: 1024, alpha: true, to: square, type: "public.png")
+        try limit.replaceSequence(for: paw, with: Array(repeating: square, count: 17))
+        let prior = try limit.themeData()
+        expect(.sequencePixelBudgetExceeded, "copies count towards global frame pixel budget") {
+            _ = try limit.duplicateLayer(id: paw)
+        }
+        let after = try limit.themeData()
+        require(prior == after, "budget failure is atomic")
+        // Incompressible RGB data exercises the independent 20 MiB byte limit.
+        let byteRoot = root.appendingPathComponent("duplicate-byte-limit")
+        let byteStore = MotionThemeStore(directory: byteRoot)
+        try writeImage(width: 1024, height: 1024, alpha: false, to: square,
+                       type: "public.png", noise: true)
+        try byteStore.replaceImage(for: paw, with: square)
+        let byteFiles = byteRoot.appendingPathComponent("images")
+        let bytesPerLayer = try requireValue(storedImageContents(in: byteFiles).values.first?.count,
+                                             "stored byte quota fixture")
+        let allowed = (20 * 1024 * 1024) / bytesPerLayer
+        require((1..<MotionSettings.maximumLayers).contains(allowed), "byte limit before layer count")
+        for _ in 1..<allowed { _ = try byteStore.duplicateLayer(id: paw) }
+        expect(.imageTooLarge, "duplicate counts against stored byte limit") {
+            _ = try byteStore.duplicateLayer(id: paw)
+        }
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: byteFiles.path)
+        require(remaining.count == allowed && byteStore.settings.layers(for: .paw).count == allowed,
+                "over-budget copy does not leak any file or layer")
+        print("motion-theme-tests: portable history and duplication PASS")
+    }
+
+    private static func testIsolatedMigration(in root: URL) throws {
+        let manager = FileManager.default
+        let legacy = root.appendingPathComponent("old")
+        let directory = root.appendingPathComponent("new")
+        let old = MotionThemeStore(directory: legacy)
+        let paw = old.settings.layers(for: .paw)[0].id
+        let image = root.appendingPathComponent("migration.png")
+        try writeImage(width: 19, height: 16, alpha: true, to: image, type: "public.png")
+        try old.replaceSequence(for: paw, with: [image, image])
+        let sequence = try old.themeData()
+        let oldState = legacy.appendingPathComponent("state.json")
+        let oldImages = legacy.appendingPathComponent("images")
+        let originalJSON = try Data(contentsOf: oldState)
+        let originalImages = try storedImageContents(in: oldImages)
+        let blocker = root.appendingPathComponent("blocked")
+        try Data([1]).write(to: blocker)
+        let retry = MotionThemeStore(directory: blocker, legacyDirectory: legacy)
+        require(retry.loadWarning != nil, "migration into a regular file must fail visibly")
+        try manager.removeItem(at: blocker)
+        retry.retryLoad()
+        let retried = try retry.themeData()
+        require(retry.loadWarning == nil && retried == sequence, "retry transfers the current v4 sequence")
+        try retry.restoreImage(for: paw)
+        let unchangedJSON = try Data(contentsOf: oldState)
+        let unchangedImages = try storedImageContents(in: oldImages)
+        require(originalJSON == unchangedJSON && originalImages == unchangedImages,
+                "migration and later edits never touch the legacy source")
+
+        try old.importTheme(data: MotionThemeStore.originalThemeData())
+        try old.replaceImage(for: .head, with: image)
+        let current = try old.themeData()
+        try manager.createDirectory(at: directory.appendingPathComponent("images"), withIntermediateDirectories: true)
+        let migrated = MotionThemeStore(directory: directory, legacyDirectory: legacy)
+        let manifest = directory.appendingPathComponent("state.json")
+        let document = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as! [String: Any]
+        let newData = try migrated.themeData()
+        require(newData == current && document["version"] as? Int == 4 && migrated.canRestorePreviousTheme,
+                "stateless destination migrates current static image and v4-only previous theme")
+        // Simulate a subsequent 0.4 save and cleanup in its own directory.
+        try old.importTheme(data: MotionThemeStore.originalThemeData())
+        try old.restoreImage(for: .head)
+        let reopened = MotionThemeStore(directory: directory, legacyDirectory: legacy)
+        let unchanged = try reopened.themeData()
+        require(unchanged == current, "legacy saves cannot overwrite the new current theme")
+        try reopened.restorePreviousTheme()
+        let restored = try reopened.themeData()
+        require(restored == sequence, "previous-only frame assets survive legacy cleanup")
+        let protected = MotionThemeStore(directory: legacy, legacyDirectory: legacy)
+        require(protected.loadWarning != nil, "overlapping migration roots are rejected")
+        expect(.invalidDestination, "cannot export into legacy tree") {
+            try reopened.exportTheme(to: legacy.appendingPathComponent("overwrite.cutepower"))
+        }
+        let badPrior = root.appendingPathComponent("bad-prior")
+        try mutateJSON(at: oldState, to: oldState) { $0["previousTheme"] = "bad" }
+        let usable = MotionThemeStore(directory: badPrior, legacyDirectory: legacy)
+        require(usable.loadWarning == nil && !usable.canRestorePreviousTheme &&
+                usable.settings == old.settings, "broken previous manifest leaves current editable")
+        print("motion-theme-tests: isolated migration PASS")
+    }
+
+    private static func testStaleDraftIsolation(in root: URL) throws {
+        let first = root.appendingPathComponent("draft-a.png")
+        let second = root.appendingPathComponent("draft-b.png")
+        try writeImage(width: 18, height: 13, alpha: true, to: first, type: "public.png")
+        try writeImage(width: 18, height: 13, alpha: true, to: second, type: "public.png", color: (0, 90, 40))
+        let source = MotionThemeStore(directory: root.appendingPathComponent("draft-sequence"))
+        let paw = source.settings.layers(for: .paw)[0].id
+        try source.replaceSequence(for: paw, with: [first, second])
+        let sequence = try source.themeData()
+        let directory = root.appendingPathComponent("draft-conflict")
+        let state = directory.appendingPathComponent("state.json")
+        let images = directory.appendingPathComponent("images")
+        let writer = MotionThemeStore(directory: directory)
+        try writer.update(MotionSettings(pawSize: 28))
+        try writer.importTheme(data: MotionThemeStore.originalThemeData())
+        let editor = MotionThemeStore(directory: directory)
+        let staleRestore = MotionThemeStore(directory: directory)
+        let original = editor.settings
+        var draft = original
+        draft.pawSize = 33
+        try writer.importTheme(data: sequence)
+        let stateBefore = try Data(contentsOf: state)
+        let imagesBefore = try storedImageContents(in: images)
+        expect(.unreadableTheme, "stale parameter save") { try editor.update(draft) }
+        require(editor.loadWarning?.contains("磁盘") == true, "first collision explains disk conflict")
+        editor.retryLoad(preservingCurrent: true)
+        require(editor.loadWarning?.contains("磁盘") == true && editor.settings == original &&
+                editor.image(for: paw) == nil && editor.canRestorePreviousTheme,
+                "a draft retry cannot adopt another writer's v4 theme or rollback")
+        editor.retryLoad(preservingCurrent: true)
+        expect(.unreadableTheme, "repeated stale draft save") { try editor.update(draft) }
+        expect(.unreadableTheme, "stale rollback after warning") { try editor.restorePreviousTheme() }
+        expect(.unreadableTheme, "stale rollback as first operation") { try staleRestore.restorePreviousTheme() }
+        require(staleRestore.loadWarning != nil, "direct restore detects a conflicting writer")
+        expect(.unreadableTheme, "healthy concurrent state cannot be reset") { try editor.recoverAsNew() }
+        let stateAfter = try Data(contentsOf: state)
+        let imagesAfter = try storedImageContents(in: images)
+        require(stateAfter == stateBefore && imagesAfter == imagesBefore,
+                "stale operations leave both disk generations and frames untouched")
+        editor.retryLoad()
+        let accepted = try editor.themeData()
+        require(editor.loadWarning == nil && accepted == sequence, "explicit discard permits adopting disk state")
+        try editor.restorePreviousTheme()
+        require(editor.settings == original, "reload adopts the writer's rollback, not the stale one")
+
+        let empty = root.appendingPathComponent("draft-never-saved")
+        let pending = MotionThemeStore(directory: empty)
+        let creator = MotionThemeStore(directory: empty)
+        try creator.importTheme(data: sequence)
+        expect(.unreadableTheme, "first save collision") { try pending.update(draft) }
+        pending.retryLoad(preservingCurrent: true)
+        require(pending.loadWarning != nil && pending.settings == MotionSettings() &&
+                !pending.canRestorePreviousTheme, "first-save draft has no disk baseline to replace")
+        expect(.unreadableTheme, "first save remains blocked") { try pending.update(draft) }
+        let firstSave = try MotionThemeStore(directory: empty).themeData()
+        require(firstSave == sequence, "concurrent first save survives retry")
+
+        let recoveredEmpty = root.appendingPathComponent("empty-repaired")
+        let emptyDraft = MotionThemeStore(directory: recoveredEmpty)
+        try FileManager.default.createDirectory(at: recoveredEmpty, withIntermediateDirectories: true)
+        let invalidManifest = recoveredEmpty.appendingPathComponent("state.json")
+        try Data("incomplete".utf8).write(to: invalidManifest)
+        expect(.unreadableTheme, "interrupted concurrent first save") { try emptyDraft.update(draft) }
+        emptyDraft.retryLoad(preservingCurrent: true)
+        require(emptyDraft.loadWarning != nil, "an invalid first save is not an empty baseline")
+        try FileManager.default.removeItem(at: invalidManifest)
+        emptyDraft.retryLoad(preservingCurrent: true)
+        try emptyDraft.update(draft)
+        require(MotionThemeStore(directory: recoveredEmpty).settings == draft,
+                "empty baseline can retry after an interrupted first save is removed")
+
+        let same = root.appendingPathComponent("draft-same-manifest")
+        let owner = MotionThemeStore(directory: same)
+        try owner.importTheme(data: sequence)
+        let held = MotionThemeStore(directory: same)
+        var edited = held.settings
+        edited.headSize = 101
+        let names = try currentThemeImageFileNames(in: same)
+        let folder = same.appendingPathComponent("images")
+        let frame = folder.appendingPathComponent(names[1])
+        let oldBytes = try Data(contentsOf: frame)
+        let newBytes = try Data(contentsOf: folder.appendingPathComponent(names[0]))
+        require(oldBytes != newBytes, "distinct PNG fixture bytes")
+        let originalState = same.appendingPathComponent("state.json")
+        let originalBytes = try Data(contentsOf: originalState)
+        try Data("incomplete".utf8).write(to: originalState)
+        expect(.unreadableTheme, "temporary damage during pending edit") { try held.update(edited) }
+        held.retryLoad(preservingCurrent: true)
+        require(held.loadWarning != nil && held.canRestorePreviousTheme && held.settings == owner.settings,
+                "failed retry retains the original in-memory rollback")
+        try originalBytes.write(to: originalState, options: .atomic)
+        held.retryLoad(preservingCurrent: true)
+        require(held.loadWarning == nil, "byte-identical manifest repair clears warning")
+        try newBytes.write(to: frame, options: .atomic)
+        expect(.unsupportedImage, "changed frame, unchanged manifest") { try held.update(edited) }
+        let changed = try MotionThemeStore(directory: same).themeData()
+        require(changed != sequence, "new frame yields a valid, different theme")
+        held.retryLoad(preservingCurrent: true)
+        require(held.loadWarning != nil && held.settings == owner.settings, "frame bytes are part of identity")
+        expect(.unreadableTheme, "frame conflict blocks rollback") { try held.restorePreviousTheme() }
+        let untouched = try MotionThemeStore(directory: same).themeData()
+        require(untouched == changed, "frame conflict preserves healthy replacement")
+        try oldBytes.write(to: frame, options: .atomic)
+        held.retryLoad(preservingCurrent: true)
+        let repaired = try held.themeData()
+        require(held.loadWarning == nil && repaired == sequence, "exact repair permits retry")
+        try held.update(edited)
+        require(MotionThemeStore(directory: same).settings == edited, "draft saves only after repair")
+        print("motion-theme-tests: two writers, draft retry and stale rollback PASS")
+    }
+
+    private static func testDamageRecovery(in root: URL) throws {
+        let manager = FileManager.default
+        let legacy = root.appendingPathComponent("broken-old")
+        let directory = root.appendingPathComponent("recovery")
+        let old = MotionThemeStore(directory: legacy)
+        let paw = old.settings.layers(for: .paw)[0].id
+        let image = root.appendingPathComponent("recovery.png")
+        try writeImage(width: 11, height: 15, alpha: true, to: image, type: "public.png")
+        try old.replaceImage(for: .head, with: image)
+        let prior = try old.themeData()
+        try old.importTheme(data: MotionThemeStore.originalThemeData())
+        try old.replaceSequence(for: paw, with: [image, image])
+        let current = try old.themeData()
+        let frame = try currentThemeImageFileNames(in: legacy)[1]
+        let broken = legacy.appendingPathComponent("images").appendingPathComponent(frame)
+        let bytes = try Data(contentsOf: broken)
+        let damage = Data("damaged frame".utf8)
+        try damage.write(to: broken)
+        let store = MotionThemeStore(directory: directory, legacyDirectory: legacy)
+        let state = directory.appendingPathComponent("state.json")
+        require(store.loadWarning != nil && store.canRestorePreviousTheme &&
+                !manager.fileExists(atPath: state.path), "bad frame prevents migration, retaining valid rollback")
+        var edit = MotionSettings()
+        edit.pawSize = 37
+        expect(.unreadableTheme, "update blocked") { try store.update(edit) }
+        expect(.unreadableTheme, "import blocked") { try store.importTheme(data: current) }
+        expect(.unreadableTheme, "history blocked") { try store.importTheme(data: prior, recordPrevious: false) }
+        expect(.unreadableTheme, "duplicate blocked") { _ = try store.duplicateLayer(id: paw) }
+        expect(.unreadableTheme, "clear blocked") { try store.restoreImage(for: paw) }
+        expect(.unreadableTheme, "replacement blocked") { try store.replaceImage(for: paw, with: image) }
+        expect(.unreadableTheme, "sequence blocked") { try store.replaceSequence(for: paw, with: [image, image]) }
+        expect(.unreadableTheme, "cannot snapshot fallback defaults") { _ = try store.themeData() }
+        require(!manager.fileExists(atPath: state.path), "blocked operations cannot mark migration complete")
+        let parent = root.appendingPathComponent("cannot-back-up")
+        let target = parent.appendingPathComponent("target")
+        let blocked = MotionThemeStore(directory: target, legacyDirectory: legacy)
+        try Data([1]).write(to: parent)
+        expect(.writeFailed, "backup cannot be created") { try blocked.recoverAsNew() }
+        let stillDamaged = try Data(contentsOf: broken)
+        require(stillDamaged == damage && blocked.loadWarning != nil && blocked.canRestorePreviousTheme,
+                "backup failure keeps warning, source and restore option")
+        try manager.removeItem(at: parent)
+        try blocked.recoverAsNew()
+        let backupNames = try manager.contentsOfDirectory(atPath: parent.path)
+        let legacyBackup = try requireValue(backupNames.first(where: { $0.hasPrefix("target.backup-") }),
+                                           "legacy recovery backup")
+        let preserved = try Data(contentsOf: parent.appendingPathComponent(legacyBackup)
+            .appendingPathComponent("images").appendingPathComponent(frame))
+        require(preserved == damage && blocked.loadWarning == nil, "recovery retries with intact backup")
+        let alternate = root.appendingPathComponent("old-restore")
+        let oldRecovery = MotionThemeStore(directory: alternate, legacyDirectory: legacy)
+        try oldRecovery.restorePreviousTheme()
+        let fromOld = try oldRecovery.themeData()
+        let savedDamage = try Data(contentsOf: broken)
+        require(fromOld == prior && savedDamage == damage, "restore during migration never edits old files")
+        try bytes.write(to: broken)
+        store.retryLoad()
+        let healthy = try store.themeData()
+        require(healthy == current && store.loadWarning == nil, "repair and retry migrate entire current theme")
+
+        let damagedFrame = directory.appendingPathComponent("images").appendingPathComponent(frame)
+        try damage.write(to: damagedFrame)
+        expect(.unsupportedImage, "running store detects changed asset before saving") { try store.update(edit) }
+        require(store.loadWarning != nil, "runtime damage pauses writes")
+        let reopened = MotionThemeStore(directory: directory, legacyDirectory: legacy)
+        require(reopened.loadWarning != nil && reopened.canRestorePreviousTheme,
+                "broken new theme never falls back to healthy old state")
+        let original = try Data(contentsOf: state)
+        try reopened.restorePreviousTheme()
+        let after = try reopened.themeData()
+        require(after == prior && reopened.loadWarning == nil && !reopened.canRestorePreviousTheme,
+                "explicit restore consumes previous snapshot and clears warning")
+        func backups() throws -> [URL] {
+            try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix("recovery.backup-") }
+        }
+        let backup = try requireValue(backups().first, "recovery preserves damaged directory")
+        let savedState = try Data(contentsOf: backup.appendingPathComponent("state.json"))
+        let savedImage = try Data(contentsOf: backup.appendingPathComponent("images").appendingPathComponent(frame))
+        require(savedState == original && savedImage == damage, "restore keeps exact bad state and frame bytes")
+        try reopened.importTheme(data: current)
+        try mutateJSON(at: state, to: state) { $0["settings"] = "broken" }
+        let malformed = MotionThemeStore(directory: directory)
+        require(malformed.loadWarning != nil && malformed.canRestorePreviousTheme,
+                "malformed current settings still allow independent recovery")
+        try malformed.restorePreviousTheme()
+        let recovered = try malformed.themeData()
+        require(recovered == prior, "recovered previous image is portable")
+        let staticName = try currentThemeImageFileNames(in: directory)[0]
+        let staticImage = directory.appendingPathComponent("images").appendingPathComponent(staticName)
+        let staticBytes = try Data(contentsOf: staticImage)
+        try staticBytes.dropLast(12).write(to: staticImage)
+        let missingEnd = MotionThemeStore(directory: directory)
+        require(missingEnd.loadWarning != nil, "truncated static PNG cannot silently become built-in artwork")
+        try staticBytes.write(to: staticImage)
+        missingEnd.retryLoad()
+        require(missingEnd.image(for: .head) != nil && missingEnd.loadWarning == nil,
+                "repairing static image restores current artwork")
+        let badJSON = Data("{truncated".utf8)
+        try badJSON.write(to: state)
+        let reset = MotionThemeStore(directory: directory, legacyDirectory: legacy)
+        require(reset.loadWarning != nil, "bad JSON signals an explicit recovery decision")
+        try reset.recoverAsNew()
+        let records = try backups().map { try Data(contentsOf: $0.appendingPathComponent("state.json")) }
+        require(records.contains(badJSON), "rebuild preserves original malformed JSON")
+        let fresh = MotionThemeStore(directory: directory, legacyDirectory: legacy)
+        require(fresh.settings == MotionSettings() && fresh.loadWarning == nil && !fresh.canRestorePreviousTheme,
+                "new theme persists without unexpectedly re-migrating legacy data")
+        try fresh.update(edit)
+        expect(.invalidTheme, "healthy state cannot be reset through recovery") { try fresh.recoverAsNew() }
+        print("motion-theme-tests: damage recovery PASS")
+    }
+
+    private static func testPNGImageSequences(in root: URL) throws {
+        let directory = root.appendingPathComponent("sequence-source")
+        let store = MotionThemeStore(directory: directory)
+        let part = MotionPart.paw
+        let id = store.settings.layers(for: part)[0].id
+        let headID = store.settings.layers(for: .head)[0].id
+        let colors: [(UInt8, UInt8, UInt8)] = [(160, 0, 0), (0, 160, 0), (0, 0, 160)]
+        // Names are deliberately not alphabetically sorted.
+        let names = ["z-red.png", "a-green.png", "m-blue.png"]
+        let urls = names.map { root.appendingPathComponent($0) }
+        for index in urls.indices {
+            try writeImage(width: 24, height: 16, alpha: true, to: urls[index],
+                           type: "public.png", color: colors[index])
+        }
+        let wrongSize = root.appendingPathComponent("sequence-wrong-size.png")
+        try writeImage(width: 25, height: 16, alpha: true, to: wrongSize, type: "public.png")
+        // A PNG suffix must not make actual JPEG data a valid sequence frame.
+        let jpeg = root.appendingPathComponent("sequence-static.jpg")
+        try writeImage(width: 24, height: 16, alpha: false, to: jpeg, type: "public.jpeg")
+        let disguised = root.appendingPathComponent("sequence-jpeg.png")
+        try FileManager.default.copyItem(at: jpeg, to: disguised)
+        let largerA = root.appendingPathComponent("sequence-large-a.png")
+        let largerB = root.appendingPathComponent("sequence-large-b.png")
+        try writeImage(width: 2048, height: 1024, alpha: true, to: largerA, type: "public.png")
+        try writeImage(width: 2050, height: 1025, alpha: true, to: largerB, type: "public.png")
+        let missing = root.appendingPathComponent("sequence-missing.png")
+        let stateURL = directory.appendingPathComponent("state.json")
+        let imagesDirectory = directory.appendingPathComponent("images")
+        let package = root.appendingPathComponent("sequence.cutepower")
+        let staticPackage = root.appendingPathComponent("sequence-static.cutepower")
+
+        func layer(_ target: MotionThemeStore) -> MotionLayer {
+            target.settings.layers(for: part)[0]
+        }
+        func version(_ url: URL) throws -> Int {
+            let document = try requireValue(
+                JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+                "sequence document")
+            return try requireValue(document["version"] as? Int, "sequence document version")
+        }
+        func colorCheck(_ image: CGImage?, index: Int, label: String) throws {
+            let image = try requireImage(image, label)
+            require(image.width == 24 && image.height == 16, "\(label): dimensions")
+            let context = try requireValue(CGContext(
+                data: nil, width: 24, height: 16, bitsPerComponent: 8, bytesPerRow: 96,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                    CGImageAlphaInfo.premultipliedLast.rawValue), "sequence RGBA context")
+            context.clear(CGRect(x: 0, y: 0, width: 24, height: 16))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 24, height: 16))
+            let pixels = try requireValue(context.data, "sequence RGBA pixels")
+                .assumingMemoryBound(to: UInt8.self)
+            let center = (8 * 24 + 12) * 4
+            require((170...190).contains(Int(pixels[center + 3])), "\(label): partial alpha")
+            require(pixels[3] == 0, "\(label): transparent corner")
+            require(pixels[center + index] > 120, "\(label): expected color channel \(index)")
+            for channel in 0..<3 where channel != index {
+                require(pixels[center + channel] < 20, "\(label): unexpected color channel")
+            }
+        }
+        func reject(_ label: String, _ operation: () throws -> Void) {
+            do {
+                try operation()
+            } catch {
+                return
+            }
+            fail("\(label): unexpectedly succeeded")
+        }
+
+        // JPEG remains valid for the old single-image API, and failed first
+        // imports may not replace that image or alter the persisted manifest.
+        require(layer(store).frames.isEmpty, "legacy layer has no sequence")
+        require(layer(store).playbackDuration == layer(store).duration, "static duration fallback")
+        try store.replaceImage(for: id, with: jpeg)
+        try store.exportTheme(to: staticPackage)
+        let oldSettings = store.settings
+        let oldState = try Data(contentsOf: stateURL)
+        let oldFiles = try storedImageContents(in: imagesDirectory)
+        reject("single-frame batch") { try store.replaceSequence(for: id, with: [urls[0]]) }
+        reject("mismatched source sizes") { try store.replaceSequence(for: id, with: [urls[0], wrongSize]) }
+        reject("JPEG disguised as PNG") { try store.replaceSequence(for: id, with: [urls[0], disguised]) }
+        reject("same ratio but mixed source dimensions") {
+            try store.replaceSequence(for: id, with: [largerA, largerB])
+        }
+        reject("unreadable final frame") { try store.replaceSequence(for: id, with: [urls[0], urls[1], missing]) }
+        reject("33-frame batch") {
+            try store.replaceSequence(for: id, with: Array(repeating: urls[0], count: 33))
+        }
+        require(store.settings == oldSettings && store.imageName(for: id) == jpeg.lastPathComponent,
+                "failed initial sequences preserve old single image")
+        require(store.image(for: id) != nil, "failed initial sequences preserve loaded JPEG")
+        let initialFiles = try storedImageContents(in: imagesDirectory)
+        let initialState = try Data(contentsOf: stateURL)
+        require(initialFiles == oldFiles && initialState == oldState, "failed batches leave no persistent changes")
+
+        // Two layers using the same URLs still allocate disjoint asset IDs.
+        try store.replaceSequence(for: id, with: urls)
+        try store.replaceSequence(for: headID, with: Array(urls.prefix(2)))
+        let original = layer(store).frames
+        let head = store.settings.layers(for: .head)[0].frames
+        require(original.count == 3 && head.count == 2, "sequence counts")
+        require(original.map(\.holdMilliseconds) == [100, 100, 100], "default frame holds")
+        let allIDs = original.map(\.id) + head.map(\.id) + [id, headID]
+        require(Set(allIDs).count == allIDs.count, "asset IDs disjoint across both layers")
+        for (index, frame) in original.enumerated() {
+            require(store.imageName(for: frame.id) == names[index], "initial supplied frame order")
+            try colorCheck(store.image(for: frame.id), index: index, label: names[index])
+        }
+        require(store.imageName(for: id) == names[0], "layer thumbnail uses first frame")
+        try colorCheck(store.image(for: id), index: 0, label: "initial thumbnail")
+
+        var edited = store.settings
+        var paws = edited.layers(for: part)
+        paws[0].frames = [original[2], original[0], original[1]]
+        for (index, milliseconds) in [100, 200, 100].enumerated() {
+            paws[0].frames[index].holdMilliseconds = milliseconds
+        }
+        paws[0].delay = 0.25
+        edited.setLayers(paws, for: part)
+        try store.update(edited)
+        require(abs(layer(store).playbackDuration - 0.4) < 1e-9, "total unequal frame holds")
+        require(abs(store.settings.sceneDuration(for: part) - 0.65) < 1e-9,
+                "scene duration includes sequence and delay")
+
+        let saved = store.settings
+        let savedState = try Data(contentsOf: stateURL)
+        let savedFiles = try storedImageContents(in: imagesDirectory)
+        func requireSequence(_ target: MotionThemeStore, _ label: String) throws {
+            require(target.settings == saved, "\(label): settings and frame order/timing")
+            for (index, colorIndex) in [2, 0, 1].enumerated() {
+                let asset = layer(target).frames[index]
+                require(target.imageName(for: asset.id) == names[colorIndex], "\(label): asset name")
+                try colorCheck(target.image(for: asset.id), index: colorIndex, label: label)
+            }
+            for (index, asset) in target.settings.layers(for: .head)[0].frames.enumerated() {
+                require(target.imageName(for: asset.id) == names[index], "\(label): other layer name")
+                try colorCheck(target.image(for: asset.id), index: index, label: label)
+            }
+            require(target.imageName(for: id) == names[2], "\(label): reordered thumbnail name")
+            try colorCheck(target.image(for: id), index: 2, label: "\(label): reordered thumbnail")
+        }
+
+        // Validate illegal frame IDs/durations through the actual settings API.
+        for millis in [0, 5001] {
+            var invalid = saved
+            var layers = invalid.layers(for: part)
+            layers[0].frames[0].holdMilliseconds = millis
+            invalid.setLayers(layers, for: part)
+            reject("invalid frame hold \(millis)") { try store.update(invalid) }
+        }
+        for collision in [original[0], head[0]] {
+            var invalid = saved
+            var layers = invalid.layers(for: part)
+            layers[0].frames[0] = collision
+            invalid.setLayers(layers, for: part)
+            reject("duplicate frame ID") { try store.update(invalid) }
+        }
+        // Reuse a layer ID in frame data via Codable, without assuming a
+        // particular public initializer or mutability of MotionImageFrame.id.
+        let frameJSON = try JSONSerialization.data(withJSONObject: ["id": headID.uuidString,
+                                                                     "holdMilliseconds": 100])
+        let collidingFrame = try JSONDecoder().decode(MotionImageFrame.self, from: frameJSON)
+        var collisionSettings = saved
+        var collisionLayers = collisionSettings.layers(for: part)
+        collisionLayers[0].frames[0] = collidingFrame
+        collisionSettings.setLayers(collisionLayers, for: part)
+        reject("frame collides with a layer") { try store.update(collisionSettings) }
+
+        reject("incomplete replacement preserves whole sequence") {
+            try store.replaceSequence(for: id, with: [urls[1], missing])
+        }
+        try requireSequence(store, "after failed replacement")
+        let afterFiles = try storedImageContents(in: imagesDirectory)
+        let afterState = try Data(contentsOf: stateURL)
+        require(afterFiles == savedFiles && afterState == savedState, "failed changes are disk-atomic")
+        for url in urls { try FileManager.default.removeItem(at: url) }
+        let reopened = MotionThemeStore(directory: directory)
+        try requireSequence(reopened, "source deleted/reopen")
+        try reopened.exportTheme(to: package)
+        let sequenceVersion = try version(package)
+        require(sequenceVersion == 4, "sequence exports v4")
+
+        let recipientDirectory = root.appendingPathComponent("sequence-recipient")
+        let recipient = MotionThemeStore(directory: recipientDirectory)
+        try recipient.importTheme(from: package)
+        try requireSequence(recipient, "cross-library import")
+        let recipientReopened = MotionThemeStore(directory: recipientDirectory)
+        try requireSequence(recipientReopened, "cross-library reopen")
+
+        // Remove a named asset from the v4 package but retain frame metadata.
+        let brokenPackage = root.appendingPathComponent("sequence-incomplete.cutepower")
+        try mutateJSON(at: package, to: brokenPackage) { document in
+            var images = document["images"] as! [[String: Any]]
+            let index = images.firstIndex { $0["name"] as? String == names[2] }
+            require(index != nil, "v4 contains third distinct frame payload")
+            images.remove(at: index!)
+            document["images"] = images
+        }
+        let recipientStateURL = recipientDirectory.appendingPathComponent("state.json")
+        let recipientImagesDirectory = recipientDirectory.appendingPathComponent("images")
+        let beforeImport = try Data(contentsOf: recipientStateURL)
+        let beforeAssets = try storedImageContents(in: recipientImagesDirectory)
+        reject("incomplete v4 import") { try recipientReopened.importTheme(from: brokenPackage) }
+        try requireSequence(recipientReopened, "after incomplete v4 import")
+        let afterImport = try Data(contentsOf: recipientStateURL)
+        let afterAssets = try storedImageContents(in: recipientImagesDirectory)
+        require(beforeImport == afterImport && beforeAssets == afterAssets,
+                "incomplete portable batch leaves current and backup unchanged")
+
+        try recipientReopened.importTheme(from: staticPackage)
+        require(layer(recipientReopened).frames.isEmpty, "imports clear replaced sequence")
+        let backupReopened = MotionThemeStore(directory: recipientDirectory)
+        require(backupReopened.canRestorePreviousTheme, "sequence retained as previous theme")
+        try backupReopened.restorePreviousTheme()
+        try requireSequence(backupReopened, "previous sequence restored without sources")
+        try requireSequence(MotionThemeStore(directory: recipientDirectory), "restored sequence reopened")
+
+        // Static replacement and restore both clear frame IDs, not just the
+        // thumbnail, and custom motion still determines v2 versus v3.
+        try reopened.replaceImage(for: id, with: jpeg)
+        require(layer(reopened).frames.isEmpty && reopened.image(for: id) != nil,
+                "single JPEG clears sequence")
+        for frame in original {
+            require(reopened.image(for: frame.id) == nil && reopened.imageName(for: frame.id) == nil,
+                    "single replacement drops old frame asset lookup")
+        }
+        try reopened.restoreImage(for: headID)
+        require(reopened.settings.layers(for: .head)[0].frames.isEmpty &&
+                reopened.image(for: headID) == nil, "restore built-in clears sequence")
+        for frame in head {
+            require(reopened.image(for: frame.id) == nil && reopened.imageName(for: frame.id) == nil,
+                    "built-in restore drops old frame asset lookup")
+        }
+        require(layer(reopened).playbackDuration == layer(reopened).duration, "restored static duration")
+        let downgraded = root.appendingPathComponent("sequence-downgraded.cutepower")
+        try reopened.exportTheme(to: downgraded)
+        let v2 = try version(downgraded)
+        require(v2 == 2, "no remaining sequence or custom curves exports v2")
+        var custom = reopened.settings
+        var staticLayers = custom.layers(for: part)
+        staticLayers[0].opacityKeyframes = [MotionKeyframe(time: 0, value: 1),
+                                            MotionKeyframe(time: 0.25, value: 0.75),
+                                            MotionKeyframe(time: 0.75, value: 0.25),
+                                            MotionKeyframe(time: 1, value: 0)]
+        custom.setLayers(staticLayers, for: part)
+        try reopened.update(custom)
+        try reopened.exportTheme(to: downgraded)
+        let v3 = try version(downgraded)
+        require(v3 == 3, "static theme with custom curves exports v3")
+        let staticReopened = MotionThemeStore(directory: directory)
+        require(staticReopened.settings == custom && staticReopened.image(for: id) != nil &&
+                staticReopened.image(for: headID) == nil, "static downgrade survives reopen")
+        // Exercise inclusive limits separately from the portability fixture.
+        let limitStore = MotionThemeStore(directory: root.appendingPathComponent("sequence-limits"))
+        let maximumURLs = try (0..<32).map { index -> URL in
+            let url = root.appendingPathComponent("sequence-limit-\(index).png")
+            try writeImage(width: 8, height: 8, alpha: true, to: url, type: "public.png")
+            return url
+        }
+        try limitStore.replaceSequence(for: id, with: maximumURLs)
+        var maximum = limitStore.settings
+        var maximumLayers = maximum.layers(for: part)
+        require(maximumLayers[0].frames.count == 32, "32-frame inclusive batch limit")
+        require(Set(maximumLayers[0].frames.map(\.id)).count == 32, "32 distinct frame identities")
+        maximumLayers[0].frames[0].holdMilliseconds = 1
+        maximumLayers[0].frames[31].holdMilliseconds = 5000
+        maximum.setLayers(maximumLayers, for: part)
+        try limitStore.update(maximum)
+        require(abs(layer(limitStore).playbackDuration - 8.001) < 1e-9,
+                "1 and 5000 ms inclusive holds and long sequence duration")
+        let maximumReopened = MotionThemeStore(directory: root.appendingPathComponent("sequence-limits"))
+        require(maximumReopened.settings == maximum, "32-frame settings survive restart")
+        require(maximumReopened.image(for: maximumLayers[0].frames[31].id) != nil,
+                "last of 32 frame assets survives restart")
+        print("motion-theme-tests: PNG sequences PASS")
     }
 
     private static func testLayerSettingsAndCompatibility(in root: URL) throws {
@@ -1643,7 +2528,8 @@ enum MotionThemeTests {
         to url: URL,
         type: String,
         orientation: Int = 1,
-        color: (UInt8, UInt8, UInt8) = (230, 120, 40)
+        color: (UInt8, UInt8, UInt8) = (230, 120, 40),
+        noise: Bool = false
     ) throws {
         let bytesPerPixel = 4
         var pixels = [UInt8](repeating: 0, count: width * height * bytesPerPixel)
@@ -1661,6 +2547,16 @@ enum MotionThemeTests {
             }
         }
 
+        if noise {
+            var seed: UInt32 = 1234
+            for offset in stride(from: 0, to: pixels.count, by: bytesPerPixel) {
+                seed = seed &* 1664525 &+ 1013904223
+                pixels[offset] = UInt8(truncatingIfNeeded: seed >> 24)
+                pixels[offset + 1] = UInt8(truncatingIfNeeded: seed >> 16)
+                pixels[offset + 2] = UInt8(truncatingIfNeeded: seed >> 8)
+                pixels[offset + 3] = 255
+            }
+        }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let provider = try requireValue(
             CGDataProvider(data: Data(pixels) as CFData),

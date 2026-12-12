@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+:root {
+  --paper: #fffbf3;
+  --ink: #33241f;
+  --muted: #786255;
+  --accent: #c34219;
+  --rose: #b53153;
+  --line: #eadfce;
+  --cream: #fff1d7;
+  --apricot: #ff984c;
+  --round: ui-rounded, "SF Pro Rounded", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--round); -webkit-font-smoothing: antialiased }
+:focus-visible { outline: 3px solid #ad4934; outline-offset: 4px }
+button:enabled, select:enabled { cursor: pointer }
+.cp-wrap { width: min(1180px, calc(100% - clamp(32px, 9vw, 112px))); margin-inline: auto }
+.cp-card { border: 1px solid var(--line); border-radius: 22px; background: #fffefa; padding: clamp(16px, 2.2vw, 28px) }
+.cp-btn { display: inline-flex; justify-content: center; align-items: center; gap: 8px; min-height: 42px; padding: 9px 18px; border: 1px solid #ddcebc; background: #fffefa; border-radius: 100px; color: var(--ink); font: 650 14px/1.45 var(--round); text-decoration: none; transition: background .16s, border-color .16s, transform .16s }
+.cp-btn:hover:not(:disabled) { border-color: #bf8d6b; background: #fff4e4; transform: translateY(-1px) }
+.cp-btn.primary { color: #fff; border-color: var(--accent); background: var(--accent) }
+.cp-btn.primary:hover:not(:disabled) { background: #a93611; border-color: #a93611 }
+.cp-btn:disabled { opacity: .55; cursor: not-allowed }
+.cp-field { min-width: 0; padding: 10px 14px; border: 1px solid #d8c8b6; border-radius: 13px; background: #fffefa; color: var(--ink); font-size: 16px; line-height: 1.5 }
+.cp-field:focus { border-color: var(--accent); outline: 3px solid #ec8e5140; outline-offset: 0 }

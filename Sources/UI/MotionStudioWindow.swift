@@ -8,9 +8,57 @@ enum MotionStudioUnsavedChangesChoice {
     case keepEditing
 }
 
+/// The application's Edit menu sends untargeted undo:/redo: through the
+/// responder chain. A field editor owns its own text history while active.
+private final class StudioEditingWindow: NSWindow {
+    weak var model: MotionStudioModel?
+
+    private var fieldEditor: NSTextView? {
+        guard let editor = firstResponder as? NSTextView, editor.isFieldEditor else { return nil }
+        return editor
+    }
+
+    @objc func undo(_ sender: Any?) {
+        if let fieldEditor { fieldEditor.undoManager?.undo() }
+        else { model?.undoEdit() }
+    }
+
+    @objc func redo(_ sender: Any?) {
+        if let fieldEditor { fieldEditor.undoManager?.redo() }
+        else { model?.redoEdit() }
+    }
+
+    // AppKit can deliver either "Z" or "z" with Shift, depending on the
+    // input source. Scope the shortcut fallback strictly to this window.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        guard attachedSheet == nil, event.type == .keyDown,
+              event.charactersIgnoringModifiers?.lowercased() == "z",
+              flags == [.command] || flags == [.command, .shift] else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if flags.contains(.shift) { redo(nil) } else { undo(nil) }
+        return true
+    }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(undo(_:)):
+            if let fieldEditor { return fieldEditor.undoManager?.canUndo == true }
+            return model?.canUndoEdit == true
+        case #selector(redo(_:)):
+            if let fieldEditor { return fieldEditor.undoManager?.canRedo == true }
+            return model?.canRedoEdit == true
+        default:
+            return super.validateMenuItem(menuItem)
+        }
+    }
+}
+
 final class MotionStudioWindow: NSObject, NSWindowDelegate {
+    var onOpenLibrary: (() -> Void)?
     let model: MotionStudioModel
-    private let playback = MotionStudioPlaybackController()
+    private let playback = MotionStudioPlaybackController(mode: .all)
     private(set) var window: NSWindow?
     private let unsavedChangesPrompt: (String) -> MotionStudioUnsavedChangesChoice
 
@@ -77,6 +125,7 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        model.setContinuousEditing(false)
         playback.stopClock()
     }
 
@@ -105,23 +154,23 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
         }
     }
 
-    private func makeWindowIfNeeded() -> NSWindow {
+    func makeWindowIfNeeded() -> NSWindow {
         if let window {
             return window
         }
 
-        let window = NSWindow(
+        let window = StudioEditingWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
+        window.model = model
         window.title = "cute power 动效工作台"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = false
-        window.minSize = NSSize(width: 960, height: 640)
-        window.contentMinSize = NSSize(width: 960, height: 640)
+        window.contentMinSize = NSSize(width: 960, height: 608)
         window.isReleasedWhenClosed = false
         window.delegate = self
 
@@ -129,7 +178,8 @@ final class MotionStudioWindow: NSObject, NSWindowDelegate {
             model: model,
             playback: playback,
             store: model.store,
-            onTryTyping: tryTypingAction
+            onTryTyping: tryTypingAction,
+            onOpenLibrary: { [weak self] in self?.onOpenLibrary?() }
         )
         let hostingView = NSHostingView(rootView: root)
         hostingView.autoresizingMask = [.width, .height]
@@ -146,9 +196,12 @@ private struct MotionStudioRootView: View {
     @ObservedObject var playback: MotionStudioPlaybackController
     @ObservedObject var store: MotionThemeStore
     let onTryTyping: () -> Void
+    let onOpenLibrary: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showsBuiltInThemes = false
+    @State private var confirmsRecovery = false
+    @State private var confirmsDiscard = false
     @State private var activeEditorSection: LayerEditorSection = .path
     @State private var timeUnit: MotionStudioTimeUnit = .seconds
 
@@ -166,7 +219,7 @@ private struct MotionStudioRootView: View {
                 .frame(width: 434)
         }
         .background(theme.paper)
-        .frame(minWidth: 960, minHeight: 640)
+        .frame(minWidth: 960, minHeight: 608)
         .sheet(isPresented: $showsBuiltInThemes) {
             BuiltInMotionThemePicker(model: model) { selectedTheme in
                 guard model.applyBuiltInTheme(selectedTheme) else { return false }
@@ -175,7 +228,18 @@ private struct MotionStudioRootView: View {
             }
         }
         .onAppear {
+            playback.selectedLayerID = model.selectedLayerID
             playback.select(duration: model.selectedDuration)
+        }
+        .onChange(of: model.selectedLayerID) { id in playback.selectedLayerID = id }
+        .onChange(of: model.themeRevision) { _ in
+            playback.select(duration: model.selectedDuration)
+        }
+        .alert("备份故障文件并新建主题？", isPresented: $confirmsRecovery) {
+            Button("取消", role: .cancel) {}
+            Button("备份后新建", role: .destructive) { model.recoverAsNew() }
+        } message: {
+            Text("将先保留故障文件的备份，再用原版主题重新开始。备份失败时不会新建。")
         }
         .onDisappear {
             playback.stopClock()
@@ -200,7 +264,18 @@ private struct MotionStudioRootView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.secondaryInk)
                 }
-                Spacer()
+                Spacer(minLength: 3)
+                Button {
+                    finishMotionStudioFieldEditing()
+                    playback.pause()
+                    guard model.commitPendingSettings() else { return }
+                    onOpenLibrary()
+                } label: {
+                    Label("我的主题", systemImage: "folder")
+                }
+                .buttonStyle(StudioButtonStyle(fill: theme.amber, foreground: theme.ink,
+                                               border: theme.amber, prominent: true))
+                .accessibilityLabel("我的主题")
                 Button {
                     finishMotionStudioFieldEditing()
                     playback.pause()
@@ -208,18 +283,16 @@ private struct MotionStudioRootView: View {
                 } label: {
                     Label("内置主题", systemImage: "square.grid.2x2")
                 }
-                .buttonStyle(StudioButtonStyle(
-                    fill: theme.amber,
-                    foreground: theme.ink,
-                    border: theme.amber,
-                    prominent: true
-                ))
+                .buttonStyle(StudioButtonStyle(fill: theme.raised, foreground: theme.ink, border: theme.border))
+                .disabled(store.loadWarning != nil)
                 .accessibilityLabel("内置主题")
                 .help("独立浏览和实播预览，应用前不会替换当前主题")
-                saveStatusIndicator
+                if store.loadWarning == nil { saveStatusIndicator }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                historyButton(redoing: false)
+                historyButton(redoing: true)
                 Picker("背景", selection: $model.canvasBackground) {
                     ForEach(MotionStudioCanvasBackground.allCases) { value in
                         Text(value.title).tag(value)
@@ -253,6 +326,23 @@ private struct MotionStudioRootView: View {
                 .foregroundColor(theme.secondaryInk)
             }
 
+            HStack(spacing: 8) {
+                Picker("预览图层", selection: $playback.mode) {
+                    ForEach(MotionStudioPreviewMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
+                .accessibilityLabel("预览图层")
+                .help("全部图层和当前层独显会忽略出现概率，仅影响预览")
+                Spacer(minLength: 0)
+                if let layer = model.selectedLayer, !layer.frames.isEmpty {
+                    frameNavigator(layer)
+                }
+            }
+
             MotionStudioCanvasRepresentable(
                 selectedPart: model.selectedPart,
                 settings: model.settings,
@@ -278,9 +368,9 @@ private struct MotionStudioRootView: View {
                 playback: playback,
                 part: model.selectedPart,
                 duration: model.selectedDuration,
-                layerCount: model.layers.count,
                 timeUnit: timeUnit,
                 onToggle: {
+                    finishMotionStudioFieldEditing()
                     playback.toggle(duration: model.selectedDuration)
                 },
                 theme: theme
@@ -293,7 +383,97 @@ private struct MotionStudioRootView: View {
         .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func historyButton(redoing: Bool) -> some View {
+        let label = redoing ? "重做" : "撤销"
+        return Button {
+            finishMotionStudioFieldEditing()
+            playback.pause()
+            if redoing { model.redoEdit() } else { model.undoEdit() }
+        } label: {
+            Image(systemName: redoing ? "arrow.uturn.forward" : "arrow.uturn.backward")
+        }
+        .buttonStyle(IconButtonStyle(theme: theme, emphasized: false))
+        .disabled(redoing ? !model.canRedoEdit : !model.canUndoEdit)
+        .accessibilityLabel(label)
+        .help(label + (redoing ? " ⇧⌘Z" : " ⌘Z"))
+    }
+
+    private func frameNavigator(_ layer: MotionLayer) -> some View {
+        let index = playback.frameIndex(in: layer)
+        let before = playback.progress * playback.duration < layer.delay
+        let current = index ?? (before ? -1 : layer.frames.count)
+        return HStack(spacing: 5) {
+            frameButton(layer, index: current - 1, previous: true)
+            Text("PNG  \(index.map { String($0 + 1) } ?? "–") / \(layer.frames.count)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundColor(theme.ink)
+            frameButton(layer, index: current + 1, previous: false)
+        }
+    }
+
+    private func frameButton(_ layer: MotionLayer, index: Int, previous: Bool) -> some View {
+        let label = previous ? "上一帧" : "下一帧"
+        return Button {
+            finishMotionStudioFieldEditing()
+            guard let current = model.selectedLayer, current.id == layer.id else { return }
+            playback.inspectFrame(index, in: current, duration: model.selectedDuration)
+        } label: {
+            Image(systemName: previous ? "backward.end.fill" : "forward.end.fill")
+        }
+        .buttonStyle(IconButtonStyle(theme: theme, emphasized: false))
+        .disabled(!layer.frames.indices.contains(index))
+        .accessibilityLabel(label)
+        .help(label + "，暂停并独显当前层")
+    }
+
+    @ViewBuilder
     private var sidebar: some View {
+        if let warning = store.loadWarning {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Label("主题加载失败，已暂停编辑", systemImage: "exclamationmark.triangle.fill")
+                        .font(.headline)
+                        .foregroundColor(colorScheme == .dark ? theme.amber : theme.warning)
+                    Text(warning).textSelection(.enabled)
+                    Text(model.hasUnsavedChanges
+                         ? "草稿尚未保存。请修回编辑前的原件再重试，或明确放弃草稿后重新加载磁盘上的主题。"
+                         : "可先检查文件与访问权限，再重试加载。也可以恢复上一个主题，或备份故障文件后新建。")
+                    HStack {
+                        Button("重试加载", action: model.retryLoad)
+                        if model.hasUnsavedChanges {
+                            Button("放弃未保存编辑…") { confirmsDiscard = true }
+                                .alert("放弃当前未保存的草稿？", isPresented: $confirmsDiscard) {
+                                    Button("取消", role: .cancel) {}
+                                    Button("放弃草稿", role: .destructive) { model.discardPendingSettings() }
+                                } message: {
+                                    Text("草稿将丢失。放弃后可重试加载磁盘上的主题。")
+                                }
+                        } else {
+                            Button("恢复上一个主题", action: restorePreviousTheme)
+                                .disabled(!model.canRestorePreviousTheme)
+                            Button("备份后新建…") { confirmsRecovery = true }
+                        }
+                    }
+                    if let feedback = model.feedback, feedback.kind == .error {
+                        feedbackCard(feedback)
+                    }
+                }
+                .font(.system(size: 12))
+                .foregroundColor(theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(18)
+                .background(theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 13))
+                .padding(14)
+            }
+            .frame(maxHeight: .infinity)
+            .background(theme.sidebar)
+        } else {
+            editorSidebar
+        }
+    }
+
+    private var editorSidebar: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -319,7 +499,7 @@ private struct MotionStudioRootView: View {
 
                     themeCard
 
-                    if let feedback = model.feedback {
+                    if let feedback = model.feedback, feedback.kind != .error {
                         feedbackCard(feedback)
                     }
                 }
@@ -332,6 +512,11 @@ private struct MotionStudioRootView: View {
                 .fill(theme.border)
                 .frame(height: 1)
 
+            if let feedback = model.feedback, feedback.kind == .error {
+                ScrollView { feedbackCard(feedback) }
+                    .frame(maxHeight: 94)
+                    .padding(.horizontal, 14)
+            }
             actionBar
         }
         .background(theme.sidebar)
@@ -421,6 +606,20 @@ private struct MotionStudioRootView: View {
                 .disabled(!model.canAddLayer)
                 .help("添加独立图层")
                 .accessibilityLabel("添加图层")
+
+                Button {
+                    finishMotionStudioFieldEditing()
+                    playback.pause()
+                    if model.duplicateSelectedLayer() {
+                        playback.select(duration: model.selectedDuration)
+                    }
+                } label: {
+                    Image(systemName: "plus.square.on.square")
+                }
+                .buttonStyle(IconButtonStyle(theme: theme, emphasized: false))
+                .disabled(!model.canAddLayer)
+                .help("复制图层，保留全部素材与动效")
+                .accessibilityLabel("复制图层")
 
                 Button {
                     finishMotionStudioFieldEditing()
@@ -539,7 +738,7 @@ private struct MotionStudioRootView: View {
                     : "导入或应用内置主题后才能恢复上一个主题"
             )
             .accessibilityLabel("恢复上一个主题")
-            .accessibilityHint("恢复切换主题前保存的主题和图片，操作成功后不能再次撤销")
+            .accessibilityHint("恢复切换主题前保存的主题和图片，该恢复快照只可使用一次")
         }
         .padding(11)
         .background(theme.card)
@@ -648,7 +847,7 @@ private struct MotionStudioRootView: View {
                 .accessibilityLabel("关闭提示")
             }
 
-            if feedback.kind == .error, model.hasUnsavedChanges {
+            if feedback.kind == .error, model.hasUnsavedChanges, store.loadWarning == nil {
                 Button(action: retryPendingSave) {
                     Label("重试保存草稿", systemImage: "arrow.clockwise")
                 }
@@ -795,15 +994,21 @@ private struct LayerRow: View {
                         Text(layer.effect.studioTitle)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(theme.ink)
-                        if image != nil {
+                        if !layer.frames.isEmpty {
+                            Text("\(layer.frames.count) 帧序列")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(theme.amber)
+                        } else if image != nil {
                             Text("自定义")
                                 .font(.system(size: 8, weight: .semibold))
                                 .foregroundColor(theme.amber)
                         }
                     }
                     Text(
-                        imageName ?? "\(String(format: "%.0f", layer.size)) pt · "
-                            + "\(timeUnit.summary(layer.duration)) · 延迟 \(timeUnit.summary(layer.delay))"
+                        !layer.frames.isEmpty
+                            ? "\(timeUnit.display(layer.playbackDuration)) · 延迟 \(timeUnit.display(layer.delay))"
+                            : imageName ?? "\(String(format: "%.0f", layer.size)) pt · "
+                                + "\(timeUnit.summary(layer.playbackDuration)) · 延迟 \(timeUnit.summary(layer.delay))"
                     )
                     .font(.system(size: 8, weight: .medium, design: .monospaced))
                     .foregroundColor(theme.secondaryInk)
@@ -830,7 +1035,7 @@ private struct LayerRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("第 \(number) 层")
-        .accessibilityValue("\(layer.effect.studioTitle)，\(image == nil ? "内置图片" : "自定义图片")")
+        .accessibilityValue("\(layer.effect.studioTitle)，\(layer.frames.isEmpty ? (image == nil ? "内置图片" : "自定义图片") : "\(layer.frames.count) 帧序列")")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -933,9 +1138,8 @@ private struct LayerEditorCard: View {
                     positionEasing: positionEasingBinding,
                     theme: theme,
                     onEditingChanged: { editing in
-                        if editing {
-                            playback.pause()
-                        }
+                        if editing { playback.pause() }
+                        model.setContinuousEditing(editing)
                     }
                 )
             }
@@ -989,7 +1193,7 @@ private struct LayerEditorCard: View {
                         .foregroundColor(theme.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(isDropTarget ? "松开即可替换当前层" : "支持直接拖入 PNG / JPEG")
+                    Text(isDropTarget ? "松开导入原图层 · 单图或 PNG 序列" : "支持拖入单张 PNG / JPEG 或多张 PNG")
                         .font(.system(size: 8, weight: .medium))
                         .foregroundColor(isDropTarget ? theme.amber : theme.secondaryInk)
                 }
@@ -1013,7 +1217,7 @@ private struct LayerEditorCard: View {
                     Label("恢复", systemImage: "arrow.uturn.backward")
                 }
                 .buttonStyle(CompactButtonStyle(theme: theme))
-                .disabled(image == nil)
+                .disabled(image == nil && layer.frames.isEmpty)
                 .accessibilityLabel("恢复默认素材")
 
                 Menu {
@@ -1031,6 +1235,25 @@ private struct LayerEditorCard: View {
                 .menuStyle(.borderlessButton)
                 .accessibilityLabel("选择素材")
                 .help("将内置素材应用于当前图层，可独立导出")
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    chooseSequence(for: layer.id)
+                } label: {
+                    Label("导入 PNG 序列", systemImage: "photo.on.rectangle.angled")
+                }
+                .buttonStyle(CompactButtonStyle(theme: theme, emphasized: true))
+                .accessibilityLabel("导入 PNG 序列")
+                .help("多选 \(sequenceCountText) 张相同源像素尺寸的 PNG，按文件名自然排序")
+                Spacer(minLength: 0)
+                Text("\(sequenceCountText) 张 · 同尺寸")
+                    .font(.system(size: 9))
+                    .foregroundColor(theme.secondaryInk)
+            }
+
+            if !layer.frames.isEmpty {
+                sequenceEditor
             }
 
             Divider()
@@ -1059,6 +1282,7 @@ private struct LayerEditorCard: View {
             }
 
             LayerMetricRow(
+                onEditingChanged: model.setContinuousEditing,
                 title: part == .paw ? "爪印尺寸" : "探头宽度",
                 valueText: String(format: "%.0f pt", layer.size),
                 rangeText: part == .paw ? "8–64 pt" : "40–160 pt",
@@ -1089,12 +1313,31 @@ private struct LayerEditorCard: View {
                 .accessibilityLabel("时长与延迟单位")
             }
 
-            timeMetricRow(
-                "单层时长", seconds: layer.duration,
-                value: metricBinding(\.duration), range: durationRange
-            )
+            if layer.frames.isEmpty {
+                timeMetricRow(
+                    "单层时长", seconds: layer.duration,
+                    value: metricBinding(\.duration), range: durationRange
+                )
+            } else {
+                HStack {
+                    Text("序列总时长")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(theme.ink)
+                    Spacer()
+                    Text(timeUnit.display(layer.playbackDuration))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(theme.amber)
+                        .accessibilityLabel("序列总时长数值")
+                        .accessibilityValue(timeUnit.display(layer.playbackDuration))
+                }
+                Text("总时长由每帧停留相加；延迟、路径、透明度和缩放作用于整段。")
+                    .font(.system(size: 9))
+                    .foregroundColor(theme.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             LayerMetricRow(
+                onEditingChanged: model.setContinuousEditing,
                 title: "出现概率",
                 valueText: motionStudioProbabilityText(layer.appearanceProbability),
                 rangeText: "0–100%",
@@ -1154,12 +1397,122 @@ private struct LayerEditorCard: View {
         }
     }
 
+    private var sequenceCountText: String {
+        let range = MotionImageFrame.countRange
+        return "\(range.lowerBound)–\(range.upperBound)"
+    }
+
+    private var sequenceHoldRange: ClosedRange<Double> {
+        let range = MotionImageFrame.holdRange
+        return Double(range.lowerBound)...Double(range.upperBound)
+    }
+
+    // The sidebar already scrolls. Keep rows in this stack rather than a
+    // nested scrolling list, so every frame and the controls below are reachable.
+    private var sequenceEditor: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("帧序列 · \(layer.frames.count) 帧")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(theme.ink)
+                Spacer()
+                Text("停留 \(MotionImageFrame.holdRange.lowerBound)–\(MotionImageFrame.holdRange.upperBound) ms")
+                    .font(.system(size: 9))
+                    .foregroundColor(theme.secondaryInk)
+            }
+            ForEach(Array(layer.frames.enumerated()), id: \.element.id) { index, frame in
+                sequenceFrameRow(frame, index: index)
+            }
+            Text("点击缩略图独显检查，使用上下箭头调序。")
+                .font(.system(size: 9))
+                .foregroundColor(theme.secondaryInk)
+        }
+    }
+
+    private func sequenceFrameRow(_ frame: MotionImageFrame, index: Int) -> some View {
+        let filename = model.imageName(for: frame.id) ?? "PNG"
+        return HStack(spacing: 5) {
+            Text(String(format: "%02d", index + 1))
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundColor(theme.secondaryInk)
+                .accessibilityLabel("第 \(index + 1) 帧")
+            Button {
+                finishMotionStudioFieldEditing()
+                guard let currentLayer, let position = currentLayer.frames.firstIndex(where: { $0.id == frame.id }) else { return }
+                playback.inspectFrame(position, in: currentLayer, duration: model.selectedDuration)
+            } label: {
+                MotionStudioThumbnail(part: part, image: model.image(for: frame.id))
+                    .frame(width: 28, height: 28)
+                    .background(playback.frameIndex(in: layer) == index ? theme.amber.opacity(0.35) : theme.raised)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("检查第 \(index + 1) 帧")
+            .help("点击独显并暂停在此帧")
+            Text(filename)
+                .font(.system(size: 10))
+                .foregroundColor(theme.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(filename)
+            Spacer(minLength: 0)
+            MotionStudioNumericField(
+                value: Binding(
+                    get: {
+                        Double(currentLayer?.frames.first(where: { $0.id == frame.id })?
+                            .holdMilliseconds ?? frame.holdMilliseconds)
+                    },
+                    set: { value in
+                        guard currentLayer != nil, value.isFinite else { return }
+                        playback.pause()
+                        model.updateFrameHold(
+                            layerID: layer.id,
+                            frameID: frame.id,
+                            milliseconds: Int(min(max(value, sequenceHoldRange.lowerBound),
+                                                  sequenceHoldRange.upperBound).rounded())
+                        )
+                    }
+                ),
+                range: sequenceHoldRange,
+                accessibilityName: "第 \(index + 1) 帧停留毫秒",
+                unit: "ms",
+                timeUnit: .milliseconds
+            )
+            .frame(width: 55, height: 22)
+            Text("ms")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundColor(theme.secondaryInk)
+            sequenceMoveButton(frame, index: index, offset: -1)
+            sequenceMoveButton(frame, index: index, offset: 1)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func sequenceMoveButton(
+        _ frame: MotionImageFrame, index: Int, offset: Int
+    ) -> some View {
+        let title = offset < 0 ? "上移第 \(index + 1) 帧" : "下移第 \(index + 1) 帧"
+        return Button {
+            finishMotionStudioFieldEditing()
+            guard currentLayer != nil else { return }
+            playback.pause()
+            model.moveFrame(layerID: layer.id, frameID: frame.id, offset: offset)
+        } label: {
+            Image(systemName: offset < 0 ? "chevron.up" : "chevron.down")
+        }
+        .buttonStyle(IconButtonStyle(theme: theme, emphasized: false))
+        .disabled(!layer.frames.indices.contains(index + offset))
+        .accessibilityLabel(title)
+        .help(title)
+    }
+
     private func timeMetricRow(
         _ title: String, seconds: Double,
         value: Binding<Double>, range: ClosedRange<Double>
     ) -> some View {
         let unit = timeUnit
         return LayerMetricRow(
+            onEditingChanged: model.setContinuousEditing,
             title: title,
             valueText: unit.display(seconds),
             rangeText: "\(unit.number(range.lowerBound))–\(unit.display(range.upperBound))",
@@ -1251,26 +1604,78 @@ private struct LayerEditorCard: View {
         }
     }
 
+    private func chooseSequence(for layerID: UUID) {
+        finishMotionStudioFieldEditing()
+        playback.pause()
+        guard model.commitPendingSettings() else { return }
+        let panel = NSOpenPanel()
+        panel.title = "导入第 \(number) 层 PNG 序列"
+        panel.message = "多选 \(sequenceCountText) 张源像素尺寸一致的 PNG（支持透明），按文件名自然排序，每帧初始停留 100 ms。"
+        panel.prompt = "导入序列"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.png]
+
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            model.replaceSequence(for: layerID, with: panel.urls)
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
+    }
+
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first else { return false }
+        guard !providers.isEmpty else { return false }
+        finishMotionStudioFieldEditing()
+        playback.pause()
         let targetLayerID = layer.id
-        provider.loadItem(
-            forTypeIdentifier: UTType.fileURL.identifier,
-            options: nil
-        ) { item, _ in
-            let url: URL?
-            if let itemURL = item as? URL {
-                url = itemURL
-            } else if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else {
-                url = nil
+        let group = DispatchGroup()
+        // Keep a slot for every provider. An unreadable member must cancel the
+        // whole batch, not silently turn a sequence into a shorter one.
+        var urls = Array<URL?>(repeating: nil, count: providers.count)
+        for (index, provider) in providers.enumerated() {
+            group.enter()
+            provider.loadItem(
+                forTypeIdentifier: UTType.fileURL.identifier,
+                options: nil
+            ) { item, error in
+                let url: URL?
+                if error != nil {
+                    url = nil
+                } else if let itemURL = item as? URL {
+                    url = itemURL
+                } else if let data = item as? Data {
+                    url = URL(dataRepresentation: data, relativeTo: nil)
+                } else {
+                    url = nil
+                }
+                DispatchQueue.main.async {
+                    if let url, url.isFileURL {
+                        urls[index] = url
+                    }
+                    group.leave()
+                }
             }
-            guard let url else { return }
-            DispatchQueue.main.async {
-                finishMotionStudioFieldEditing()
-                playback.pause()
-                model.replaceImage(for: targetLayerID, with: url)
+        }
+        group.notify(queue: .main) {
+            let failedCount = urls.filter { $0 == nil }.count
+            guard failedCount == 0 else {
+                model.reportImageDropFailure(for: targetLayerID, failedCount: failedCount)
+                return
+            }
+            let files = urls.compactMap { $0 }
+            finishMotionStudioFieldEditing()
+            playback.pause()
+            if files.count == 1, let file = files.first {
+                model.replaceImage(for: targetLayerID, with: file)
+            } else {
+                if model.replaceSequence(for: targetLayerID, with: files), currentLayer != nil {
+                    activeSection = .motion
+                }
             }
         }
         return true
@@ -1281,7 +1686,6 @@ private struct PlaybackBar: View {
     @ObservedObject var playback: MotionStudioPlaybackController
     let part: MotionPart
     let duration: Double
-    let layerCount: Int
     let timeUnit: MotionStudioTimeUnit
     let onToggle: () -> Void
     let theme: MotionStudioTheme
@@ -1291,7 +1695,8 @@ private struct PlaybackBar: View {
             HStack(spacing: 10) {
                 Button(action: onToggle) {
                     Label(
-                        playback.isPlaying ? "暂停" : "整组播放",
+                        playback.isPlaying ? "暂停" :
+                            (playback.progress > 0 && playback.progress < 1 ? "继续播放" : "整组播放"),
                         systemImage: playback.isPlaying ? "pause.fill" : "play.fill"
                     )
                 }
@@ -1305,13 +1710,18 @@ private struct PlaybackBar: View {
                 )
                 .keyboardShortcut(.space, modifiers: [])
 
-                Text(
-                    playback.isPlaying
-                        ? "正在播放 · \(part.studioTitle) \(layerCount) 层"
-                        : "拖动时间轴逐帧检查"
-                )
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(theme.secondaryInk)
+                Button {
+                    finishMotionStudioFieldEditing()
+                    playback.replay(duration: duration)
+                } label: {
+                    Label("重播", systemImage: "arrow.counterclockwise")
+                }
+                .buttonStyle(CompactButtonStyle(theme: theme))
+                .accessibilityLabel("从头重播")
+                Toggle("循环", isOn: $playback.loops)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.ink)
 
                 Spacer()
 
@@ -1346,6 +1756,7 @@ private struct PlaybackBar: View {
 }
 
 private struct LayerMetricRow: View {
+    let onEditingChanged: (Bool) -> Void
     let title: String
     let valueText: String
     let rangeText: String
@@ -1356,6 +1767,11 @@ private struct LayerMetricRow: View {
     var displayScale: Double = 1
     var step: Double? = nil
     var timeUnit: MotionStudioTimeUnit? = nil
+
+    private func sliderEditing(_ editing: Bool) {
+        if editing { finishMotionStudioFieldEditing() }
+        onEditingChanged(editing)
+    }
 
     var body: some View {
         let scale = displayScale
@@ -1386,16 +1802,12 @@ private struct LayerMetricRow: View {
             // blocked segment is disabled; the full segment remains editable.
             Group {
                 if let step {
-                    Slider(value: $value, in: range, step: step, onEditingChanged: { editing in
-                        if editing { finishMotionStudioFieldEditing() }
-                    })
+                    Slider(value: $value, in: range, step: step, onEditingChanged: sliderEditing)
                 } else {
                     Slider(
                         value: range.lowerBound < range.upperBound ? $value : .constant(0),
                         in: range.lowerBound < range.upperBound ? range : 0...1,
-                        onEditingChanged: { editing in
-                            if editing { finishMotionStudioFieldEditing() }
-                        }
+                        onEditingChanged: sliderEditing
                     )
                 }
             }

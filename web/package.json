@@ -1,0 +1,47 @@
+{
+  "name": "cute-power-web",
+  "version": "0.6.0",
+  "private": true,
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev": "NEXT_TELEMETRY_DISABLED=1 next dev -H 127.0.0.1 -p ${PORT:-3216}",
+    "build": "NEXT_TELEMETRY_DISABLED=1 next build",
+    "start": "NEXT_TELEMETRY_DISABLED=1 HOSTNAME=127.0.0.1 PORT=${PORT:-3216} node --env-file-if-exists=.env .next/standalone/server.js",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "CHECKPOINT_DISABLE=1 prisma generate",
+    "db:migrate": "CHECKPOINT_DISABLE=1 prisma migrate deploy",
+    "db:seed": "tsx prisma/seed.ts",
+    "prestart": "node -e \"const fs=require('node:fs'); for (const dir of ['.next/static',...(fs.existsSync('public')?['public']:[])]) fs.cpSync(dir,'.next/standalone/'+dir,{recursive:true})\""
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1189.0",
+    "@prisma/client": "6.19.3",
+    "lucide-react": "1.91.0",
+    "next": "16.5.1",
+    "nodemailer": "10.6.6",
+    "qrcode": "1.5.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sharp": "0.35.6",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@tailwindcss/postcss": "4.3.5",
+    "@types/node": "24.19.5",
+    "@types/nodemailer": "8.0.2",
+    "@types/qrcode": "1.5.6",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "postcss": "8.5.35",
+    "prisma": "6.19.3",
+    "tailwindcss": "4.3.5",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}
